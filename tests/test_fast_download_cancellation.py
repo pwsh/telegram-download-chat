@@ -307,7 +307,8 @@ async def test_reduce_threads_halves_and_logs():
     d = _make_throttle_downloader(4)
     await d._reduce_threads_on_throttle(4)
     assert d._current_connections == 2
-    d.logger.warning.assert_called_once_with("Decrease threads to %d", 2)
+    d.logger.warning.assert_called_once()
+    assert "rate limiting" in d.logger.warning.call_args[0][0]
 
 
 @pytest.mark.asyncio
@@ -323,13 +324,19 @@ async def test_reduce_threads_ignores_stale_generation():
 
 
 @pytest.mark.asyncio
-async def test_reduce_threads_floors_at_one():
+async def test_reduce_threads_floors_at_one_then_shrinks_files():
     d = _make_throttle_downloader(2)
+    d.config = {"settings": {"media_concurrency": 3}}
+    d._throttle_ceiling = None
+    d._concurrency_cache = None
+    d._last_shrink = -100.0
     await d._reduce_threads_on_throttle(2)  # 2 -> 1
     assert d._current_connections == 1
 
-    # Already at the floor: no further change, no log.
+    # At the connection floor, further throttle signals escalate to reducing
+    # the file-level concurrency instead.
     d.logger.warning.reset_mock()
     await d._reduce_threads_on_throttle(1)
     assert d._current_connections == 1
-    d.logger.warning.assert_not_called()
+    assert d._throttle_ceiling == 2
+    d.logger.warning.assert_called_once()

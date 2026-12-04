@@ -94,3 +94,7 @@ Thumbs.db
 # Local agent / tool state
 .claude/
 .ralphex/
+
+# Retired files kept locally for reference (see archive/README.md).
+# Nothing here is built, imported, or shipped.
+archive/

@@ -118,10 +118,12 @@ To build the package:
 python -m build
 ```
 
-To build the Windows executable:
+To build every Windows distribution (base + portable zips, `setup.exe`, the
+`app-<version>.zip` update payload, and both one-file executables) in one run:
 ```powershell
 .\build_windows.ps1
 ```
+Build a subset with `-Portable`, `-Installer`, or `-OneFile`.
 
 ## Debugging
 

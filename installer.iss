@@ -1,8 +1,8 @@
 ; Inno Setup installer for the two-part embeddable Windows build.
 ;
-; Compiled by build_windows_installer.ps1 AFTER build_windows_embed.ps1 has
-; produced dist\telegram-download-chat\ (runtime\ + app\ + launchers). It wraps
-; that portable tree into a setup.exe with Start Menu / desktop shortcuts and an
+; Compiled by build_windows.ps1 (stage 4), after its earlier stages produced
+; dist\telegram-download-chat\ (runtime\ + app\ + launchers). It wraps that
+; portable tree into a setup.exe with Start Menu / desktop shortcuts and an
 ; uninstaller.
 ;
 ; Per-user install (PrivilegesRequired=lowest, DefaultDirName under

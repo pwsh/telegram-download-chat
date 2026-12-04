@@ -1,10 +1,10 @@
-import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..paths import get_relative_to_downloads_dir
+from .atomic import write_json_atomic
 from .reactions import format_reactions_text, normalize_reactions
 
 
@@ -292,7 +292,7 @@ class MessagesMixin:
     ) -> int:
         saved = 0
         txt_path.parent.mkdir(parents=True, exist_ok=True)
-        txt_path.write_text("", encoding="utf-8")  # Truncate for fresh overwrite
+        lines: List[str] = []
 
         ordered_messages = self.prepare_messages_for_txt(messages, sort_order)
 
@@ -354,11 +354,13 @@ class MessagesMixin:
                 else:
                     line = f"{text}\n\n"
 
-                with open(txt_path, "a", encoding="utf-8") as f:
-                    f.write(line)
+                lines.append(line)
                 saved += 1
             except Exception as e:
                 logging.warning(f"Error saving message to TXT: {e}")
+
+        with open(txt_path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
 
         if self._fetched_usernames_count > 0 or self._fetched_chatnames_count > 0:
             self._save_config()
@@ -471,8 +473,9 @@ class MessagesMixin:
             annotate_forum_topic_titles(serializable_messages, forum_titles)
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(serializable_messages, f, ensure_ascii=False, indent=2)
+        if download_media:
+            self.register_pending_media(messages, attachments_dir)
+        write_json_atomic(output_path, serializable_messages, indent=2)
 
         if save_txt:
             txt_path = output_path.with_suffix(".txt")
@@ -518,10 +521,7 @@ class MessagesMixin:
                             m["attachment_path"] = download_results[mid]
                             changed = True
                 if changed:
-                    with open(output_path, "w", encoding="utf-8") as f:
-                        json.dump(
-                            serializable_messages, f, ensure_ascii=False, indent=2
-                        )
+                    write_json_atomic(output_path, serializable_messages, indent=2)
 
         # HTML / PDF export (after media download so attachment paths are final)
         if not chat_title:

@@ -52,7 +52,10 @@ def test_hint_text_mentions_saved_messages_and_formats():
     for needle in ("Saved Messages", "me", "folder:Work", "messages.json"):
         assert needle in tip
         assert needle in html
-    assert html.startswith("<ul")
+    # The help block explains multi-chat input and includes worked examples.
+    assert "Add" in html and "Remove" in html
+    assert "Examples" in html
+    assert "<ul" in html
 
 
 def test_default_flags_tooltip_off_help_on(qapp):
@@ -74,7 +77,7 @@ def test_default_flags_tooltip_off_help_on(qapp):
         tab = DownloadTab()
 
     assert tab.chat_info_btn is None  # tooltip off by default
-    assert tab.chat_edit.toolTip() == ""
+    assert tab.chat_id_edit.toolTip() == ""
     assert tab.chat_help_btn is not None  # help on by default
     assert tab.chat_help_label is not None
 
@@ -82,7 +85,7 @@ def test_default_flags_tooltip_off_help_on(qapp):
 def test_both_flags_on(qapp):
     tab = _make_tab((True, True))
     # Tooltip on the field and the info button.
-    assert "Saved Messages" in tab.chat_edit.toolTip()
+    assert "Saved Messages" in tab.chat_id_edit.toolTip()
     assert tab.chat_info_btn is not None
     assert "Saved Messages" in tab.chat_info_btn.toolTip()
     # Collapsible help starts hidden, toggles open. Use isHidden() (the explicit
@@ -101,13 +104,13 @@ def test_both_flags_off(qapp):
     assert tab.chat_info_btn is None
     assert tab.chat_help_btn is None
     assert tab.chat_help_label is None
-    assert tab.chat_edit.toolTip() == ""
+    assert tab.chat_id_edit.toolTip() == ""
 
 
 def test_tooltip_only(qapp):
     tab = _make_tab((True, False))
     assert tab.chat_info_btn is not None
-    assert "Saved Messages" in tab.chat_edit.toolTip()
+    assert "Saved Messages" in tab.chat_id_edit.toolTip()
     assert tab.chat_help_btn is None
     assert tab.chat_help_label is None
 
@@ -115,6 +118,6 @@ def test_tooltip_only(qapp):
 def test_help_only(qapp):
     tab = _make_tab((False, True))
     assert tab.chat_info_btn is None
-    assert tab.chat_edit.toolTip() == ""
+    assert tab.chat_id_edit.toolTip() == ""
     assert tab.chat_help_btn is not None
     assert tab.chat_help_label is not None

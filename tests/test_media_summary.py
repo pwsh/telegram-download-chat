@@ -183,7 +183,7 @@ async def test_fast_download_fallback_counted(tmp_path, monkeypatch):
 
     download_to = tmp_path / "f.bin"
 
-    async def fake_standard(message, file):
+    async def fake_standard(message, file, progress_callback=None):
         Path(file).write_bytes(b"x" * 128)
         return str(file)
 
@@ -238,9 +238,9 @@ async def test_download_all_media_emits_summary(tmp_path):
         # Simulate the per-file recording the real path would do.
         d._media_stats.downloaded_files += 1
         d._media_stats.downloaded_bytes += 1000
-        return attachments_dir / "images" / f"{msg['id']}.jpg"
+        return attachments_dir / "images" / f"{msg['id']}.jpg", "downloaded", 1000
 
-    d.download_message_media = AsyncMock(side_effect=fake_download)
+    d._download_message_media_detailed = AsyncMock(side_effect=fake_download)
 
     await d.download_all_media(
         [
@@ -267,9 +267,9 @@ async def test_download_all_media_resets_stats_between_runs(tmp_path):
 
     async def fake_download(msg, attachments_dir):
         d._media_stats.cached_files += 1
-        return None
+        return None, "cached", None
 
-    d.download_message_media = AsyncMock(side_effect=fake_download)
+    d._download_message_media_detailed = AsyncMock(side_effect=fake_download)
 
     await d.download_all_media([{"id": 1, "media": {"k": 1}}], ad)
     assert d._media_stats.cached_files == 1
@@ -308,3 +308,34 @@ def test_worker_handles_media_summary_event():
     assert summaries == [event]
     assert any("5 files" in s and "5.0 MB" in s for s in statuses)
     assert any("2.50 MB/s" in s for s in statuses)
+
+
+# ---------------------------------------------------------------------------
+# Repair completeness report (verify folded into the repair run)
+# ---------------------------------------------------------------------------
+
+
+def test_repair_summary_complete():
+    s = MediaStats(downloaded_files=1200, cached_files=800)
+    report = s.repair_summary()
+    assert "1200 missing or invalid file(s) re-downloaded" in report
+    assert "800 already present and valid" in report
+    assert "COMPLETE" in report
+    assert "INCOMPLETE" not in report
+
+
+def test_repair_summary_incomplete_counts_failures_and_hash_failures():
+    s = MediaStats(downloaded_files=5, cached_files=10, failed_files=2, hash_failures=1)
+    report = s.repair_summary()
+    assert "3 file(s) could NOT be obtained" in report
+    assert "2 download failures" in report
+    assert "1 failed hash verification" in report
+    assert "INCOMPLETE" in report
+
+
+def test_repair_summary_reports_skipped_and_dedup():
+    s = MediaStats(downloaded_files=3, cached_files=1, deduplicated_files=4)
+    report = s.repair_summary(skipped_by_type=50)
+    assert "4 reused" in report
+    assert "50 file(s) intentionally skipped by type" in report
+    assert "COMPLETE" in report  # skipped/dedup are not "missing"

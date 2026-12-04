@@ -4,6 +4,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import List
 
@@ -11,6 +12,28 @@ from PySide6.QtCore import QThread, Signal
 
 from telegram_download_chat.core.progress import PROGRESS_ENV_VAR, parse_progress_line
 from telegram_download_chat.paths import get_downloads_dir
+
+#: A download process that prints nothing for this long is considered hung.
+#: Longer than the longest wait the downloader honors (a 1 h rate limit).
+SILENCE_LIMIT_SECONDS = 2 * 3600
+SILENCE_CHECK_SECONDS = 30
+
+
+def kill_process_tree(process) -> None:
+    """End a process and its children.
+
+    The one-file executable runs the program in a child process; ending only
+    the parent would leave that child running and holding the output pipe.
+    """
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    else:
+        process.kill()
 
 
 class WorkerThread(QThread):
@@ -20,8 +43,18 @@ class WorkerThread(QThread):
     progress = Signal(int, int)  # current, maximum
     status_update = Signal(str)  # parsed status for status bar
     media_progress = Signal(int, int, str)  # current, total, file (relative path)
+    media_event = Signal(dict)  # full structured media event (status, bytes, …)
+    media_file_progress = Signal(dict)  # in-flight per-file event (received/total)
+    media_plan = Signal(dict)  # planned media totals (files, bytes)
+    file_entry = Signal(dict)  # one scanned media file (selective manager)
+    file_list_done = Signal(int)  # file scan finished (total count)
     message_progress = Signal(int, str)  # fetched count, last message date (ISO)
     media_summary = Signal(dict)  # post-media-download summary counters
+    chat_info = Signal(dict)  # resolved chat identity {chat, name}
+    date_range = Signal(dict)  # message date span {chat, newest, oldest}
+    watermark = Signal(str)  # incremental completeness date (YYYY-MM-DD)
+    connections_event = Signal(dict)  # live connection limits/usage telemetry
+    verify_progress = Signal(dict)  # verify audit progress (scan / files stage)
     comments_progress = Signal(int, int, int)  # posts_done, posts_total, comments
     finished = Signal(list, bool)  # files, was_stopped_by_user
 
@@ -38,15 +71,24 @@ class WorkerThread(QThread):
         self.current_max = 1000  # Initial maximum value
         self._is_running = True
         self._stopped_by_user = False
+        self.timed_out = False  # ended by the silence watchdog
+        self._saw_output = False
         self.process = None
         self._stop_file = None  # Path to stop file for inter-process communication
 
-    def stop(self):
-        """Stop the worker thread gracefully."""
-        self._is_running = False
+    def stop(self, graceful: bool = False):
+        """Stop the worker's CLI subprocess via the stop file.
+
+        Args:
+            graceful: True = stop new activity but let files that are already
+                transferring finish ("finish" mode); False = cancel in-flight
+                transfers too (their partial files are deleted by the core).
+        """
         self._stopped_by_user = True
+        if not graceful:
+            self._is_running = False
         if self.process:
-            # Create a stop file to signal the process to stop gracefully
+            # The stop file's content selects the mode in the CLI subprocess.
             if not self._stop_file:
                 import tempfile
 
@@ -54,8 +96,12 @@ class WorkerThread(QThread):
                     Path(tempfile.gettempdir()) / "telegram_download_stop.tmp"
                 )
             try:
-                self._stop_file.touch()
-                self.log.emit("\nSending graceful shutdown signal...")
+                self._stop_file.write_text("finish" if graceful else "now")
+                self.log.emit(
+                    "\nFinishing files in progress, then stopping..."
+                    if graceful
+                    else "\nSending stop signal..."
+                )
             except Exception:
                 # Fallback to terminate if stop file creation fails
                 self.process.terminate()
@@ -109,6 +155,7 @@ class WorkerThread(QThread):
                 return
             file = str(event.get("file") or "")
             self.media_progress.emit(current, total, file)
+            self.media_event.emit(event)
             if total > 0:
                 self.progress.emit(current, total)
                 self.status_update.emit(f"Downloading media {current}/{total}")
@@ -126,6 +173,47 @@ class WorkerThread(QThread):
                 )
             else:
                 self.status_update.emit(f"Fetched {fetched} messages")
+        elif etype == "media_plan":
+            self.media_plan.emit(event)
+        elif etype == "media_file":
+            self.media_file_progress.emit(event)
+        elif etype == "file_entry":
+            self.file_entry.emit(event)
+        elif etype == "file_list_done":
+            try:
+                self.file_list_done.emit(int(event.get("total") or 0))
+            except (TypeError, ValueError):
+                self.file_list_done.emit(0)
+        elif etype == "chat_info":
+            self.chat_info.emit(event)
+        elif etype == "date_range":
+            self.date_range.emit(event)
+        elif etype == "watermark":
+            date_str = str(event.get("date") or "")
+            if date_str:
+                self.watermark.emit(date_str)
+        elif etype == "connections":
+            self.connections_event.emit(event)
+        elif etype == "verify":
+            self.verify_progress.emit(event)
+            try:
+                if event.get("stage") == "scan":
+                    scanned = int(event.get("scanned") or 0)
+                    total = int(event.get("total") or 0)
+                    if total:
+                        self.status_update.emit(
+                            f"Verifying: scanned {scanned:,}/{total:,} messages"
+                        )
+                    else:
+                        self.status_update.emit(
+                            f"Verifying: scanned {scanned:,} messages"
+                        )
+                elif event.get("stage") == "files":
+                    checked = int(event.get("checked") or 0)
+                    total = int(event.get("total") or 0)
+                    self.status_update.emit(f"Verifying files {checked:,}/{total:,}")
+            except (TypeError, ValueError):
+                pass
         elif etype == "media_summary":
             self.media_summary.emit(event)
             self.status_update.emit(self._format_media_summary(event))
@@ -205,9 +293,33 @@ class WorkerThread(QThread):
 
         self.progress.emit(current, self.current_max)
 
+    def _watch_silence(self, finished: threading.Event) -> None:
+        """End the process when it hangs, so queued chats still get their turn.
+
+        Counts checks rather than clock time: sleep must not look like a hang.
+        """
+        silent = 0.0
+        while not finished.wait(SILENCE_CHECK_SECONDS):
+            if self._saw_output:
+                self._saw_output = False
+                silent = 0.0
+                continue
+            silent += SILENCE_CHECK_SECONDS
+            if silent >= SILENCE_LIMIT_SECONDS:
+                self.timed_out = True
+                message = (
+                    f"No activity for {silent / 60:.0f} minutes: ending this "
+                    "download. Unfinished files are retried on the next run."
+                )
+                self.log.emit(message)
+                logging.warning(message)
+                kill_process_tree(self.process)
+                return
+
     def run(self):
         """Run the worker thread."""
         files = []
+        finished = threading.Event()
 
         try:
             # Build the command using the module path directly
@@ -238,11 +350,16 @@ class WorkerThread(QThread):
                 env=env,
             )
 
+            threading.Thread(
+                target=self._watch_silence, args=(finished,), daemon=True
+            ).start()
+
             # Read output in real-time
             while self._is_running and self.process.poll() is None:
                 line = self.process.stdout.readline()
                 if not line:
                     break
+                self._saw_output = True
 
                 line = line.rstrip()
 
@@ -275,6 +392,7 @@ class WorkerThread(QThread):
             self.log.emit(f"Error in worker thread: {str(e)}")
             logging.error("Worker thread error", exc_info=True)
         finally:
+            finished.set()
             # Ensure process is terminated
             if (
                 hasattr(self, "process")

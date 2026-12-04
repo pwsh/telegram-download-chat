@@ -8,9 +8,10 @@ Telegram Download Chat is a Python CLI utility that downloads and analyzes Teleg
 
 ### Key Components
 
-- **Core Engine** (`core/` package): Contains `TelegramChatDownloader` plus helper modules (`auth`, `config`, `download`, `entities`, `media`, `messages`, `context`, `render`, `progress`, `comments`, `citations`, `reactions`, `update_checker`) built on Telethon
-- **CLI Interface** (`cli.py`): Command-line interface with argument parsing and async message processing
-- **GUI Interface** (`gui_app.py`): PySide6-based graphical interface with threading for async operations
+- **Core Engine** (`core/` package): Contains `TelegramChatDownloader` (`downloader.py`, composed from mixins) plus helper modules (`auth`, `auth_utils`, `config`, `download`, `entities`, `media`, `fast_download`, `messages`, `context`, `render`, `progress`, `comments`, `citations`, `reactions`, `topics`, `presets`, `update_checker`, `app_updater`) built on Telethon. (A legacy top-level `core.py` shim was archived — the `core/` package always shadowed it at import time, so it was unreachable.)
+- **CLI Interface** (`cli/` package): `__init__.py` (`main`/`async_main`, GUI dispatch, signal handling), `arguments.py` (`CLIOptions`, `parse_args`), `commands.py` (download/convert/folder commands plus keyword, subchat, and date-split helpers)
+- **GUI Interface** (`gui/` package): PySide6-based — `main.py`, `worker.py` (CLI subprocess + progress parsing), `tabs/` (download/convert/settings), `widgets/`, `windows/`, `auth/`, `utils/`
+- **Web Interface** (`web/` package): Streamlit UI, launched via `telegram-download-chat-web`
 - **MCP Server** (`mcp/` package): Model Context Protocol server exposing Telegram chat tools for AI assistants
 - **Configuration** (`paths.py`): Handles config file management and application directories
 
@@ -54,6 +55,9 @@ TG_E2E=1 pytest -m e2e   # override the group via TG_E2E_GROUP
 After export/render changes, save live e2e results to the repo's `./data` directory
 (gitignored; the dir is kept via `data/.gitkeep`) rather than a path outside the repo.
 
+- Tests are feature-scoped `tests/test_<feature>.py`; there is no `conftest.py` — shared JSON fixtures live in `tests/fixtures/`.
+- `asyncio_mode = "auto"` (pyproject), so async tests need no `@pytest.mark.asyncio` decorator.
+
 ### Code Quality
 ```bash
 # Format code
@@ -64,7 +68,12 @@ isort src/ tests/
 
 # Type checking
 mypy src/
+
+# Pre-commit hooks (git-cliff CHANGELOG.md regeneration, black, isort)
+pre-commit run --all-files
 ```
+
+Black (88 cols) and isort (black profile) are configured in `pyproject.toml`. There is no flake8 config file despite the dev dependency.
 
 ### Building
 ```bash
@@ -74,9 +83,11 @@ python -m build
 # Install from source
 pip install .
 
-# Build PyInstaller executables
-./build_macos.sh      # macOS
+# Build every Windows distribution in one run (base + portable zips,
+# setup.exe, app-<v>.zip update payload, one-file .exe + portable .exe).
+# Subsets: -Portable / -Installer / -OneFile.
 ./build_windows.ps1   # Windows
+./build_macos.sh      # macOS (dormant: CI job is commented out)
 ```
 
 ### Release
@@ -84,8 +95,14 @@ pip install .
 # Bump version, run tests, build, and publish
 python deploy.py patch   # or: minor | major
 ```
+- `deploy.py` runs, in order: `python -m bumpversion <part>` (only when the part is given) → `pytest -v` (aborts on failure) → clean `dist/`/`build/`/`src/*.egg-info` + `python -m build` → `twine check dist/*` → `twine upload dist/*`.
 - If a step fails and you re-run, skip the already-completed steps.
 - To fold release fixups into the version-bump commit, amend it (`git commit --amend`).
+- Version plumbing: bumpversion (`.bumpversion.cfg`) patches `pyproject.toml` + `src/telegram_download_chat/__init__.py`, commits, and tags `v{new_version}`. `pyproject.toml` also carries a `[tool.bumpversion] current_version` block that must be kept in sync with `.bumpversion.cfg` (they have drifted before). The runtime version itself comes from setuptools_scm (git tags → generated `_version.py`).
+- CI: `.github/workflows/test.yml` runs `pytest --cov` (Ubuntu, py3.12) on pushes/PRs. Pushing a `v*` tag triggers `.github/workflows/build.yml`, which builds the Windows exe, the Inno Setup installer + `app-<version>.zip` update asset, publishes to PyPI, and creates the GitHub release.
+
+### Agent plugin generation
+`skills/telegram-download-chat/SKILL.md` is the single source of truth for the AI-agent plugins. `python scripts/gen_agent_plugins.py` regenerates the derived artifacts (`.cursor/rules/telegram-download-chat.mdc`, `.codex/prompts/telegram-download-chat.md`, Claude plugin under `.claude-plugin/`). Never edit the generated files directly — `tests/test_agent_plugins.py` fails if they drift from the skill. After editing the skill, rerun the generator.
 
 ### Running
 ```bash
@@ -96,10 +113,9 @@ python -m telegram_download_chat username
 python -m telegram_download_chat gui
 # or
 telegram-download-chat gui
-
-# From source
-python main.py  # Launches GUI by default
 ```
+
+Note: `launcher.py` is the PyInstaller entry point; use `python -m telegram_download_chat` for direct runs. (The old repo-root `main.py` was archived — it was unreferenced and imported the nonexistent `telegram_download_chat.gui_app`.)
 
 ## Configuration
 
@@ -125,11 +141,21 @@ python main.py  # Launches GUI by default
 
 ### Filtering & Splitting
 - `--subchat`: Extract message threads/replies
-- `--split`: Split output by month/year
+- `--split`: Split output by month/year, or `--split topics` to split a forum into one `<chat>/<topic_slug>/` subdirectory per topic (`core/topics.py`)
 - `--user`: Filter by specific sender
 - `--max-date`: Messages on or before this date
 - `--min-date`: Messages on or after this date
 - `--media-placeholders`: Insert media type indicators (e.g. `[photo]`, `[file=name.pdf]`) in TXT output
+- `--media-min-size-mb N` / `--exclude-users ids` / `--repair` / `--media-ids list|@file` / `--list-files`: min-size skip (mirrors `--media-max-size-mb`, `_resolve_media_min_size_bytes`); drop messages from given sender ids before saving (`filter_out_excluded_users` in `cli/commands.py`); repair mode re-validates cached files (size + recorded hash via `_cached_file_is_valid`) and re-downloads bad ones (`_resolve_repair_mode`); targeted by-id download — `--media-ids` dispatches to `commands.download_media_by_ids`, which fetches only the selected messages via batched `get_messages(ids=…)` (no history walk), downloads their media with repair-mode validation for present files, and patches `attachment_path` into the existing messages.json (`_update_attachment_paths`); `_resolve_media_only_ids` accepts `@path`; metadata-only file list emitting `file_entry`/`file_list_done` events (`list_media_files` in `core/verify.py`) that powers the GUI selective-download manager.
+- Live concurrency: `download_all_media` uses a fixed worker pool (`_MAX_CONCURRENCY` workers) each gated by `_live_concurrency_limit()`, which re-reads `settings.media_concurrency` from the config file every `_CONCURRENCY_REFRESH_SECONDS` — so a mid-run GUI change raises/lowers active downloads. Throttle backoff now lowers a `_throttle_ceiling` instead of retiring semaphore slots.
+- GUI restructure: a persistent `StatusHeader` (stage/chat/progress) sits above a `QTabWidget` of Configuration (renamed Download; hosts a collapsible "Global settings" group with base folder = `settings.save_path`, concurrency, speed limit), Convert, Files, Preview, Log, Settings. Log/Files/Preview are dedicated tabs (no splitter); the View menu shows/hides each tab (persisted as `window.tab_<key>`). `FileListWidget` gained the selective-download manager (`begin_file_list`/`add_file_entry`/`end_file_list`, checkbox rows, filter bar, `download_requested`/`list_files_requested` signals); `MainWindow._retrieve_file_list` runs `--list-files`, `_download_selected_files` runs `--media-ids` (targeted by-id fetch — no `--overwrite`, no history re-download). The download form's mode combo is now resume/overwrite/repair; min/max size on their own row; exclude-users field; the command preview shows only the selected chat.
+- `--media-skip-types T`: comma-separated media categories to exclude from download (requires `--media`; valid names = `MEDIA_CATEGORIES` in `core/media.py`; config fallback `settings.media_skip_types`). Excluded files are filtered out of `media_messages` upfront (`_resolve_media_skip_types`) so they never download and never count toward progress totals. The GUI exposes per-type checkboxes (images/videos/audio/documents/archives/stickers/polls/other) per chat: `DEFAULT_CHAT_CONFIG` carries a `media_<type>` bool each, and `media_skip_types_from_config` (in `core/chat_config.py`) maps the unchecked ones to `--media-skip-types` ("other" also covers contacts/locations; the legacy `skip_images` flag is still honored). `--media-skip-extensions E` (per-chat `media_skip_extensions`, `_resolve_media_skip_extensions`) additionally skips files by filename extension (dot/case-insensitive), filtered in the same `_is_downloadable` pass.
+- Oldest-first media + only-new-messages window: `download_all_media` sorts `media_messages` oldest→newest and tracks a completeness watermark (highest contiguous prefix of fully-resolved files), emitting a day-granular `watermark` progress event as each older day finishes. The GUI (`_on_watermark`) advances the running chat's `until` (min date) to the day before, safely and incrementally, for resume-mode chats only; `_maybe_advance_only_new_window` does the same from the CLI's end-of-run `date_range` event (newest message date). `DownloadTab.advance_only_new_window` reopens a stale `from_date` (max date) to tomorrow when it would precede the new min.
+- Per-file live progress: `_make_file_progress_callback` wraps the rate-limiter callback and emits throttled (≥0.5s apart) `media_file` events (`file`, `received`, `total`) during each transfer; the worker forwards them via `media_file_progress = Signal(dict)` and the Files panel renders in-flight bytes/percent/speed per row (`update_media_file_progress`), overwritten by the final `media` event.
+- `cryptg` is a hard dependency: without it Telethon decrypts MTProto in pure Python (~0.8 MB/s single-threaded — measured 839× slower than cryptg's AES-NI path), which users experience as a ~300 KB/s ceiling that looks like rate limiting. `_warn_if_slow_crypto()` logs a clear warning at media-run start when neither cryptg nor libssl is available. (The FastTelethon gist's `pyaesni` suggestion is superseded by cryptg — maintained, prebuilt wheels.)
+- Adaptive throttle backoff: Telegram exposes no queryable bandwidth quota, only signals (FloodWait, dropped sockets). `_reduce_threads_on_throttle` first halves per-file connections (generation-guarded); once at 1, `_request_concurrency_shrink` retires file-concurrency semaphore slots (15s cooldown between shrinks) down to individual sequential downloads. Reductions are counted in `MediaStats.throttle_reductions` and surfaced with final `connections × files` in the summary line/event and the GUI stats bar.
+- Telethon/asyncio log noise: `install_telethon_log_filters()` (`core/fast_download.py`) installs process-wide, one-time filters that rewrite/suppress routine throttling messages ("Server closed the connection", "wrong session ID" security errors, reconnect AttributeError spam, "Attempt N at new auth_key failed", asyncio "Task was destroyed" for telethon tasks). Cleanup-timeout senders get their network loops cancelled and are parked in `_ORPHANED_SENDERS` so pending tasks aren't GC'd mid-run.
+- `--media-max-size-mb N`: skip media files whose Telegram-declared size exceeds N MB (requires `--media`; 0/omit = unlimited; config fallback `settings.media_max_size_mb`). Enforced in `_download_message_media_detailed` before any bytes are transferred; skips are counted as `skipped_files`/`skipped_bytes` in `MediaStats` and surfaced in the `media_summary` event and summary line. Already-cached files are reported cached even when over the limit. The GUI exposes this as a "Max file size" spin next to the media checkbox.
 - `--media`: Download all media types with organized category directories (images/, videos/, documents/, audio/, stickers/, contacts/, locations/, polls/, etc.) and concurrent downloads (5 simultaneous). Supports photos, videos, documents, audio, stickers, contacts (VCF), geo locations (JSON), polls, dice, and games. Files above ~5 MB use parallel multi-connection MTProto chunking (FastTelethon-style, see `core/fast_download.py`); connection count auto-tunes per Premium status (Premium=4, free=2) and is overridable via `media_parallel_connections` in config. Threshold is overridable via `media_parallel_threshold_mb`. Earlier defaults (8/4 connections, 1 MB threshold) triggered Telegram's per-account throttling and stalled the run. During long throttled runs, Telegram file references can expire before a file is reached; these are automatically refetched (by message id) and the download is retried once via the standard single-stream downloader.
 - `--no-fast-download`: Disable the parallel chunked downloader and fall back to single-stream Telethon for all files.
 
@@ -157,7 +183,51 @@ python main.py  # Launches GUI by default
 ### Structured GUI Progress
 - The core emits machine-readable progress events (`core/progress.py`) as single JSON stdout lines prefixed with `@@TDCPROGRESS@@` (`PROGRESS_PREFIX`), gated by the `TDC_STRUCTURED_PROGRESS` env var (`PROGRESS_ENV_VAR`).
 - The GUI worker sets that env var on the CLI subprocess and parses the lines (`parse_progress_line`) into Qt signals instead of scraping log text; normal CLI runs stay clean. Event types: `messages`, `media`, `media_summary`. In-process callers/tests can pass a `sink` callable to `emit_progress`.
+- Each per-file `media` event carries `current`/`total`, `file` (relative path — the *predicted* path when the file was skipped/failed so the GUI can still name the row), `status` (`downloaded`/`cached`/`skipped`/`failed`), `bytes` (on-disk or declared size), and cumulative `downloaded_bytes` for live speed/ETA math. The worker forwards the full dict via the `media_event = Signal(dict)` signal (the legacy `media_progress(int,int,str)` signal remains for compatibility).
 - GUI stylesheet helpers live in `gui/utils/styles.py` (e.g. `style_checkboxes`) so unchecked checkboxes match the input background.
+
+### Main window layout (tabbed)
+- `MainWindow` = crypto banner + persistent `StatusHeader` (`gui/widgets/status_header.py`: stage line, detail label, progress bar; `set_stage`/`show_busy`/`update_progress`/`set_idle`/`set_complete`) + a `QTabWidget` of Configuration / Convert / Files / Preview / Log / Settings. The Download tab keeps a private `StatusHeader` for standalone use; `MainWindow` replaces it with the shared one. The View menu shows/hides each tab (`_set_tab_visible`, order preserved via `_page_order`; persisted as `window.tab_<key>`). `apply_app_theme(app)` (`gui/utils/styles.py`) installs the app-wide Fusion + Telegram-blue QSS theme; the dark/light variant is picked from the startup palette (`app_theme_stylesheet(dark)`).
+- Configuration/Convert/Settings pages are wrapped in `QScrollArea` (`_wrap_in_scroll_area`) so the window can be resized small; Files/Preview/Log are top-level panels.
+- The Configuration tab's form (global settings, chats, per-chat settings, command preview) lives in a collapsible "Configuration ▼" section (`set_config_expanded`/`toggle_config`; compact "N of M chats enabled" summary when collapsed; auto-collapses when a run starts; persists via `form_settings.config_expanded`). A separate arrow-toggle collapses the "Global settings (all chats)" form (`_toggle_global_settings`), which writes `settings.save_path` (base download folder), `settings.media_concurrency`, and `settings.media_speed_limit_mbps` directly to the config.
+- `LogViewer` auto-scrolls only while the user is at the bottom (`_is_at_bottom` slack check in `append`); scrolling up to read pauses following. `PreviewWidget` (`gui/widgets/preview_widget.py`) is the shared preview pane, injected into `FileListWidget` via `attach_preview`.
+- `FileListWidget` is a 6-column `QTreeWidget` (File/Size/Status/Type/Date/Author). During a run: one live row per attachment from `media`/`media_file` events (in-flight bytes/percent/speed) plus the stats bar (files done/total, bytes, speed, ETA) and `media_summary` totals; output files append as "Saved" rows. Selective manager: `begin_file_list`/`add_file_entry`/`end_file_list` populate checkable rows from `--list-files` events; the filter bar narrows by status/type/size/name/author; `download_requested(list-of-ids)` → `MainWindow._download_selected_files` runs `--media --media-ids <ids> --overwrite`; `list_files_requested` → `_retrieve_file_list` runs `--list-files`.
+- The Configuration tab shows a live `CommandPreview` (`gui/widgets/command_preview.py`) for the **selected chat only**, copyable and directly editable — an edited command overrides the form on Start (each non-empty line becomes a job, parsed by `parse_commands`) until Reset.
+
+### Stop modes (graceful vs hard)
+- The stop file now carries a mode: content `finish` = graceful (stop new activity — message fetching and queued media — but let in-flight transfers complete), anything else = hard (cancel in-flight too). `DownloadMixin.stop(graceful=)` writes it; `_check_stop_signal()` polls/latches it and is used by both the fetch loop and the media watchdog (`_cancel_watchdog` skips cancellation in graceful mode). This also fixed a gap where the stop file wasn't polled at all during the media phase.
+- A hard cancel deletes the partially-written file (`asyncio.CancelledError` handler in `_download_message_media_detailed`) — critical because resume treats an existing file as complete, so a surviving partial would never be re-downloaded.
+- GUI: `WorkerThread.stop(graceful=)` writes the mode (graceful keeps the output pump running until the subprocess exits on its own). Stop button and window close both prompt: finish current files / stop-or-exit now (deletes partials) / cancel; "finish then exit" sets `_close_after_finish` and the window closes from `_on_worker_finished`. The duplicate legacy `closeEvent` was removed.
+
+### Verification (--verify)
+- `core/verify.py` `verify_download`: metadata-only server re-walk of the date window compared against the local `messages.json` (comments/citation backfills excluded) and `attachments/` dir. Expected attachments honor the active `--media-skip-types` / `--media-max-size-mb`; a missing file, zero-byte file, or declared-size mismatch marks the run incomplete (`"error"` key → exit 1). Deleted-on-server messages are informational. Wired as `--verify` (single chat and inside `--batch`; `verify_chat` in `cli/__init__.py`).
+- Downloaded attachments get their mtime set to the message's post date (`_stamp_file_date` in `core/media.py`, best-effort).
+- `--dedup` (`DedupIndex` in `core/hashes.py`, `attachments/.dedup.json`; per-chat `dedup` key / GUI "Skip duplicates" checkbox): the same file re-posted carries the same document id, so a duplicate is recognized via `_extract_binary_object().id` before any transfer — `_download_message_media_detailed` returns status `"dedup"`, reuses the recorded path, and counts `MediaStats.deduplicated_files/_bytes`. Downloads and cached files seed the index.
+- `--progress-stats` (`downloader._progress_stats`): the periodic media progress log gains a size/speed/ETA suffix (`_format_progress_stats`, using `_planned_bytes` emitted in the `media_plan` event). The GUI footer (`MainWindow.download_stats_label`, a permanent status-bar widget) shows remaining size / speed / ETA from the `media_plan` + per-file `media` events.
+- GUI global settings (base folder = `settings.save_path`, `media_concurrency`, `media_speed_limit_mbps`, scheduler `auto_refresh_*`) live only in the Configuration tab's collapsible "Global settings" group and save on change (`_save_global_settings` → `global_settings_changed` → `MainWindow._setup_scheduler`); the Settings tab's Downloads group and its Save button were removed.
+- Unavailable media: terminal download failures are recorded in `attachments/.unavailable.json` (`UnavailableManifest` in `core/hashes.py`; `_record_unavailable` in `core/media.py`). A `FileReferenceExpiredError` that survives the refetch-retry is marked `permanent` (deleted / self-destructing media; media event status `"unavailable"`, shown as "Unavailable on Telegram" in the Files panel); other failures record as transient with an attempt counter. A later successful download clears the entry. `--verify` checks missing attachments against this manifest (via the predicted rel path) and reports them as `attachments_unavailable` — informational, not incomplete.
+- Retry queue: the non-permanent entries in `.unavailable.json` are the retry queue. `save_messages` calls `register_pending_media` **before** writing `messages.json` (which moves the `since_id` resume point), and `retry_pending_media` (`cli/commands.py`) refetches queued files by id on the next run. `downloader._outstanding_media` keeps `run_complete` false while any remain.
+- Unchanged runs: `process_chat_download` skips citations and exports when nothing is new and `.messages.state` matches `_export_fingerprint`. Add any new option that changes export output to that fingerprint.
+- Stall protection: `_with_stall_limit` (`core/media.py`) per file; `WorkerThread._watch_silence` (`gui/worker.py`) per process. The GUI one relies on the CLI printing something at least every 2 hours.
+- `--verify-hashes` (`core/hashes.py`; per-chat GUI checkbox `verify_hashes` on the media row; config fallback `settings.verify_hashes`): `verify_against_telegram` checks a local file against `upload.getFileHashes` (SHA-256 per 128 KiB chunk; returns None when unavailable — some photos/RPC errors — which is not a failure). Inline: `_post_download_hash_check` runs right after each transfer — a mismatch deletes the corrupt file and counts `MediaStats.hash_failures` (+`hash_verified` on success); every file's full SHA-256 is recorded in `attachments/.hashes.json` (`HashManifest`, saved at end of `download_all_media`) so later checks run offline. Deep verify: `--verify --verify-hashes` compares local files against the manifest first, falls back to Telegram for unrecorded files (then records them), and any mismatch marks the verification incomplete.
+- The GUI exposes verification as a "Verify" button beside Start Download (`start_verify` → `_start_run(verify=True)` appends `--verify` to every job); `MainWindow._job_stages` shows a single "Verifying against Telegram" stage for such jobs. Verify never downloads — a normal (resume) run afterwards fetches whatever was reported missing.
+- `install_telethon_log_filters()` is now called at CLI startup (`async_main`), not first parallel download, so throttling noise during message fetching is filtered too; it also wraps `sys.unraisablehook` (`_make_unraisable_hook`) to drop Telethon "coroutine ignored GeneratorExit" teardown tracebacks, which bypass logging.
+
+### Headless batch mode (--batch)
+- `--batch [FILE]` runs the GUI-configured chats without a display: `run_batch` (`cli/__init__.py`) loads `form_settings.chats` from the app config (or a JSON file: bare list / `{"chats": [...]}` / full `form_settings` dump), filters via `enabled_chat_configs`, and downloads each chat sequentially with its own `CLIOptions` built by `parse_args(chat_config_to_cli_args(cfg))`. Per-chat downloader knobs (`_media_max_size_mb`, `_media_skip_types`, `_no_fast_download`, cached `_fast_dl_settings`) are re-applied per chat.
+- The config shape (`DEFAULT_CHAT_CONFIG`) and config→args mapping live in `core/chat_config.py` — the single source of truth shared by the GUI (`_build_cmd_args_for` delegates to it) and batch mode, so GUI runs and `--batch` runs are identical. `apply_date_window` (extracted from `async_main`) resolves `--last-days` per chat.
+- `__main__.py` propagates `main()`'s exit code via `sys.exit` (it used to swallow it), so schedulers detect failed `python -m telegram_download_chat` runs; exit is 0 only when every chat succeeded.
+
+### Per-chat configurations + job queue
+- Chats are a list of per-chat config dicts (`DEFAULT_CHAT_CONFIG` in `gui/tabs/download_tab.py`): identifier, `enabled` flag, `output_dir` (empty = default `<downloads>/<chat>/`; set → `--output <dir>/messages.json`), plus every download preference (limit/dates/media/max-size/html/pdf/comments/mode). The selector combo + Add/Remove buttons manage the list; the settings form reads/writes the selected chat (`_chat_to_form`/`_form_to_chat`, guarded by `_loading_form`).
+- `start_download` emits `download_started(list-of-jobs)` (`{"args", "output", "chat"}`), one job per enabled chat (`_build_jobs`). `MainWindow` runs them sequentially via a job queue (`_start_next_job`/`_on_worker_finished` chaining); Stop clears the queue. Log/files-panel reset happens once per run, results accumulate across jobs.
+- Settings persist as `form_settings.chats` (list) + `form_settings.current_chat`; `_migrate_legacy_settings` converts the pre-list layout (single `chat` string + shared flags) on first load.
+
+### Download performance & scheduling
+- `settings.media_concurrency` (1–10, default 5) replaces the hardcoded per-run file fan-out in `download_all_media` (`_resolve_media_concurrency`).
+- `settings.media_speed_limit_mbps` (0 = unlimited) creates a shared token-bucket `RateLimiter` (`core/rate_limiter.py`) per run (`_resolve_rate_limiter`); both download paths pace themselves via an awaited progress callback (`limiter.throttle_callback()` — Telethon and `fast_download.download_file` both await async progress callbacks), so the cap bounds total bandwidth across concurrent files.
+- The GUI exposes these plus a scheduler in Settings → Downloads (`_setup_downloads_group` in `gui/tabs/settings_tab.py`; saving emits `download_settings_changed`). `MainWindow._setup_scheduler` arms a `QTimer` from `settings.auto_refresh_enabled`/`auto_refresh_interval_minutes`; `_on_scheduled_refresh` re-runs all enabled chats (skipped while a run is active) — with the default resume mode this is an incremental "check for new content".
+- TDLib (github.com/tdlib/td) was evaluated as an alternative backend and rejected: it's a native C++ library needing per-platform binaries and its own session format, which would break the pip install, the embeddable Windows build, and existing sessions. Its useful ideas (parallel chunked downloads, bounded concurrency, bandwidth control, local caching) are implemented natively here on Telethon.
 
 ### Update Checker (Windows GUI)
 - `core/update_checker.py` queries GitHub `releases/latest`, parses the `vX.Y.Z` tag, and compares versions. The installer download URL (`telegram-download-chat.exe`) is resolved on Windows only; other platforms open the releases page.
@@ -168,14 +238,15 @@ python main.py  # Launches GUI by default
 - Platform-specific build scripts
 - GUI auto-launches when no CLI args provided
 
-### Two-part Windows build (embeddable Python, tiny updates)
-- `build_windows_embed.ps1` produces a two-part portable distribution so per-release updates are ~150 KB instead of re-shipping the runtime:
+### Windows build (single script, all distributions)
+- **`build_windows.ps1` is the only build entry point** — one execution produces every package. Stages: (1) embeddable base tree, (2) portable zip, (3) one-file PyInstaller builds, (4) `setup.exe` via ISCC. The one-file stage runs before the installer, and a default run warns-and-skips the installer when Inno Setup is absent (an explicit `-Installer` still fails), so the optional external tool can never cost you the other artifacts. `dist\` is cleaned once up front so no stage wipes another's output; switches `-Portable` / `-Installer` / `-OneFile` build a subset (default: all). The superseded `build_windows_embed.ps1` / `build_windows_installer.ps1` were merged into it and archived.
+- The build produces a two-part portable distribution so per-release updates are ~150 KB instead of re-shipping the runtime:
   - **Base** (`runtime/`): the official Windows *embeddable* CPython + all third-party packages (`pip install --target runtime/site-packages`) + launchers (`telegram-download-chat.cmd` CLI, `telegram-download-chat-gui.vbs` GUI). A `pythonXY._pth` points the interpreter at `..\site-packages` and `..\..\app`. Installed once; re-shipped only on a Python/dependency bump (the Python minor version is pinned, so deps' `.pyd` are ABI-locked to it).
   - **App** (`app/`): only our `telegram_download_chat` source, replaced wholesale on each release.
 - `scripts/package_embed.py` is the build-time half (unit-tested in `tests/test_package_embed.py`): `build_app_zip` makes `app-<version>.zip` (source + generated `_version.py` + `version.txt`, no bytecode). CLI: `package_embed.py build-app …`. There is **no** manifest/per-file-diff (the old `package_portable.py` onedir scheme was removed) — the app part is small enough to replace wholesale.
 - `core/app_updater.py` is the **runtime** half shipped *inside* the app (unit-tested in `tests/test_app_updater.py`): `find_app_install_dir` (detects the `<install>/app/telegram_download_chat` + sibling `runtime/` layout), `download_app_zip`, `apply_app_update` (atomic `app/` swap: optional sha256 verify → extract to temp → validate payload → rename-swap with rollback), and `perform_app_update` (download + apply, refuses when not an embeddable install). Manual CLI: `python -m telegram_download_chat.core.app_updater apply <zip> <install-dir>`.
 - GUI integration (`gui/tabs/settings_tab.py`): when an update is available **and** `find_app_install_dir()` is non-None, the "Download" button becomes **"Update now"** and runs `perform_app_update(update_checker.get_app_update_url(latest))` on a worker thread, then offers a restart (relaunch via `QProcess.startDetached(sys.executable, ["-m","telegram_download_chat","gui"])`). Otherwise it falls back to opening the release/installer URL in the browser. `update_checker.get_app_update_url(version)` builds the `app-<version>.zip` asset URL.
-- Optional `setup.exe` (`installer.iss` + `build_windows_installer.ps1`, sanity-tested in `tests/test_installer_inno.py`): Inno Setup wrapper around the portable tree. `build_windows_installer.ps1` runs `build_windows_embed.ps1`, reads the version from `dist\telegram-download-chat\app\version.txt`, and compiles `installer.iss` (`/dMyAppVersion=`) into `dist\telegram-download-chat-v<version>-setup.exe`. Install is **per-user** (`PrivilegesRequired=lowest`, `DefaultDirName={localappdata}\Programs\...`) and shortcuts run `runtime\python\pythonw.exe -m telegram_download_chat gui` with `WorkingDir={app}` — both deliberate so the in-app updater can swap `app\` without elevation and without `app\` being the process cwd. The release workflow (`.github/workflows/build.yml`) installs Inno Setup via choco, runs `build_windows_installer.ps1`, and publishes `telegram-download-chat-v<version>-setup.exe` plus `app-<version>.zip` (the in-app update asset) alongside the legacy one-file `telegram-download-chat.exe`. The shipped icon `assets/icon.ico` is a multi-size ICO (16–256 px); a 256-only ICO renders broken at small shortcut/taskbar sizes (guarded by `tests/test_icon.py`).
+- `setup.exe` (`installer.iss`, sanity-tested in `tests/test_installer_inno.py`): Inno Setup wrapper around the portable tree, compiled by `build_windows.ps1` stage 4 (`/dMyAppVersion=<resolved version>`) into `dist\telegram-download-chat-v<version>-setup.exe`. Install is **per-user** (`PrivilegesRequired=lowest`, `DefaultDirName={localappdata}\Programs\...`) and shortcuts run `runtime\python\pythonw.exe -m telegram_download_chat gui` with `WorkingDir={app}` — both deliberate so the in-app updater can swap `app\` without elevation and without `app\` being the process cwd. The release workflow (`.github/workflows/build.yml`) installs Inno Setup via choco, runs `build_windows.ps1` once, and publishes the setup.exe, `app-<version>.zip` (the in-app update asset), the portable zip, the one-file `telegram-download-chat.exe`, and the single-file portable `telegram-download-chat-portable-<version>.exe` (a PyInstaller build carrying `hooks/rthook_portable.py`, which defaults `TDC_DATA_DIR` to `data\` beside the .exe). The shipped icon `assets/icon.ico` is a multi-size ICO (16–256 px); a 256-only ICO renders broken at small shortcut/taskbar sizes (guarded by `tests/test_icon.py`).
 
 ### MCP Server
 - Exposes `telegram_get_messages` and `telegram_connection_status` tools

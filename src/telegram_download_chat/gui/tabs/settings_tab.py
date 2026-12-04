@@ -11,6 +11,7 @@ from typing import Any, Dict
 from PySide6.QtCore import QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFormLayout,
     QFrame,
     QGroupBox,
@@ -32,6 +33,7 @@ from telethon.errors import (
 
 from ...core import TelegramChatDownloader, app_updater, update_checker
 from ...core.auth_utils import TelegramAuth, TelegramAuthError
+from ...core.log_files import mask_phone
 from ...paths import get_app_dir
 from ..auth import SessionManager
 from ..utils.config import ConfigManager
@@ -369,9 +371,14 @@ class SettingsTab(QWidget):
         try:
             self.config.load()
 
-            session_file = get_app_dir() / "session.session"
+            from telegram_download_chat.paths import resolve_session_path
+
+            # Normalize a stale/missing session_path (e.g. an absolute
+            # %APPDATA% path carried into a portable install by a copied
+            # config) to the current data directory's session file.
+            session_file = resolve_session_path(self.config.get("session_path", ""))
             is_session_exists = session_file.exists()
-            if not self.config.get("session_path", ""):
+            if self.config.get("session_path", "") != str(session_file):
                 self.config.set("session_path", str(session_file))
             # Safely load API credentials if widgets exist
             if hasattr(self, "api_id_edit") and self.api_id_edit is not None:
@@ -402,16 +409,11 @@ class SettingsTab(QWidget):
             self._set_logged_in(False, show_login=True)
             return
 
-        # Then check if we have a session path
-        session_path = self.config.get(
-            "session_path", get_app_dir() / "session.session"
-        )
-        if not session_path:
-            self._set_logged_in(False, show_login=True)
-            return
+        # Then check the session file (config path normalized to this
+        # install's data directory).
+        from telegram_download_chat.paths import resolve_session_path
 
-        # Check if session file exists
-        session_file = Path(session_path)
+        session_file = resolve_session_path(self.config.get("session_path", ""))
         if not session_file.exists():
             self._set_logged_in(False, show_login=True)
             return
@@ -455,6 +457,34 @@ class SettingsTab(QWidget):
 
                 # Update UI based on validation result
                 if is_valid:
+                    # Resolve who this session belongs to, so the Settings tab
+                    # can show the account (name/@username/phone) instead of
+                    # just the session file name.
+                    try:
+                        me = await telegram_auth.client.get_me()
+                        name = " ".join(
+                            filter(
+                                None,
+                                [
+                                    getattr(me, "first_name", None),
+                                    getattr(me, "last_name", None),
+                                ],
+                            )
+                        ).strip()
+                        username = getattr(me, "username", None)
+                        phone_me = getattr(me, "phone", None)
+                        parts = [
+                            p
+                            for p in (
+                                name or None,
+                                f"@{username}" if username else None,
+                                f"+{phone_me}" if phone_me else None,
+                            )
+                            if p
+                        ]
+                        self._account_label = " ".join(parts)
+                    except Exception:
+                        self._account_label = ""
                     # Successfully validated session
                     self._set_logged_in(True, skip_validation=True)
                 else:
@@ -478,6 +508,22 @@ class SettingsTab(QWidget):
             # On any unexpected error, show login form
             self._set_logged_in(False, show_login=True)
 
+    def _save_config_keys(self, mapping: dict) -> None:
+        """Reload the on-disk config, apply keys, and save.
+
+        The settings tab holds a long-lived ``self.config`` loaded at startup;
+        writing it directly would clobber keys other components (the
+        Configuration tab's chat list and global settings) wrote to disk in
+        the meantime. Reloading first merges the latest disk state.
+        """
+        try:
+            self.config.load()
+        except Exception as e:
+            logging.warning(f"Could not reload config before save: {e}")
+        for key, value in mapping.items():
+            self.config.set(key, value)
+        self.config.save()
+
     def _save_api_credentials(self):
         """Save API credentials to config."""
         api_id = self.api_id_edit.text().strip()
@@ -494,10 +540,10 @@ class SettingsTab(QWidget):
             QMessageBox.warning(self, "Error", "API ID must be a number.")
             return
 
-        # Save to config
-        self.config.set("settings.api_id", api_id)
-        self.config.set("settings.api_hash", api_hash)
-        self.config.save()
+        # Save to config (merge with on-disk state).
+        self._save_config_keys(
+            {"settings.api_id": api_id, "settings.api_hash": api_hash}
+        )
 
         # Update the Telegram auth instance
         self._update_telegram_auth()
@@ -540,12 +586,11 @@ class SettingsTab(QWidget):
             return
 
         # Create or update the Telegram auth instance
-        session_path = Path(self.config.get("session_path", ""))
-        if not session_path:
-            from telegram_download_chat.paths import get_app_dir
+        from telegram_download_chat.paths import resolve_session_path
 
-            session_path = get_app_dir() / "session.session"
-            session_path.parent.mkdir(parents=True, exist_ok=True)
+        session_path = resolve_session_path(self.config.get("session_path", ""))
+        session_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.config.get("session_path", "") != str(session_path):
             self.config.set("session_path", str(session_path))
 
         proxy_url = self.config.get("settings.proxy_url") or None
@@ -609,9 +654,7 @@ class SettingsTab(QWidget):
                 if not self.phone_code_hash:
                     logging.warning("No phone_code_hash received from downloader")
                 else:
-                    logging.info(
-                        f"Successfully connected to Telegram, phone_code_hash: {self.phone_code_hash}"
-                    )
+                    logging.info("Successfully connected to Telegram")
             except Exception as e:
                 error_msg = f"Failed to connect to Telegram: {str(e)}"
                 logging.error(error_msg, exc_info=True)
@@ -619,16 +662,17 @@ class SettingsTab(QWidget):
 
             # Save phone number to config
             try:
-                self.config.set("settings.phone", phone)
-                self.config.save()
-                logging.debug(f"Saved phone number to config: {phone}")
+                self._save_config_keys({"settings.phone": phone})
+                logging.debug(f"Saved phone number to config: {mask_phone(phone)}")
             except Exception as e:
                 error_msg = f"Failed to save phone number to config: {str(e)}"
                 logging.error(error_msg, exc_info=True)
                 # Don't raise, as this isn't critical for the login flow
 
             logging.info("Verification code request completed successfully")
-            logging.info(f"Successfully requested verification code for {phone}")
+            logging.info(
+                f"Successfully requested verification code for {mask_phone(phone)}"
+            )
             return True
 
         except Exception as e:
@@ -656,7 +700,7 @@ class SettingsTab(QWidget):
                 )
                 return
 
-            logging.debug(f"Starting code request for phone: {phone}")
+            logging.debug(f"Starting code request for phone: {mask_phone(phone)}")
 
             # Disable UI elements during code request
             self.phone_edit.setEnabled(False)
@@ -666,7 +710,7 @@ class SettingsTab(QWidget):
             self.get_code_btn.setText("Sending...")
 
             # Show loading state
-            status_msg = f"Sending verification code to {phone}..."
+            status_msg = f"Sending verification code to {mask_phone(phone)}..."
             logging.debug(status_msg)
             if hasattr(self, "log_view"):
                 self.log_view.append(status_msg)
@@ -726,9 +770,7 @@ class SettingsTab(QWidget):
         """
         try:
             # Update UI first to show success state
-            success_msg = (
-                f"Verification code sent to {phone}. Please check your messages."
-            )
+            success_msg = f"Verification code sent to {mask_phone(phone)}. Please check your messages."
             if hasattr(self, "log_view"):
                 self.log_view.append(success_msg)
             logging.info(success_msg)
@@ -742,8 +784,7 @@ class SettingsTab(QWidget):
             self.get_code_btn.setText("Resend Code")
 
             # Save phone number
-            self.config.set("settings.phone", phone)
-            self.config.save()
+            self._save_config_keys({"settings.phone": phone})
 
             # Show success message
             QMessageBox.information(self, "Code Sent", success_msg)
@@ -986,11 +1027,10 @@ class SettingsTab(QWidget):
             phone = self.phone_edit.text().strip() or self.config.get(
                 "settings.phone", ""
             )
-            session_path = self.config.get(
-                "session_path", get_app_dir() / "session.session"
-            )
-            session_name = (
-                Path(session_path).name if session_path else "Unknown session"
+            from telegram_download_chat.paths import resolve_session_path
+
+            session_path = str(
+                resolve_session_path(self.config.get("session_path", ""))
             )
 
             # Show loading state while validating
@@ -999,10 +1039,13 @@ class SettingsTab(QWidget):
                 self.logout_btn.setEnabled(False)
                 return
 
-            # Update status with session info
+            # Update status: identify the account (name/@username/phone,
+            # resolved during validation) and show the full session file path
+            # — the bare file name ("session.session") says nothing useful.
+            account = getattr(self, "_account_label", "") or phone or "Unknown"
             self.status_label.setText(
-                f"You are logged in as {phone or 'Unknown'}\n"
-                f"Session: {session_name}"
+                f"You are logged in as {account}\n"
+                f"Session file: {session_path or 'Unknown'}"
             )
             self.logout_btn.setEnabled(True)
 
@@ -1012,8 +1055,9 @@ class SettingsTab(QWidget):
                 and hasattr(self, "telegram_auth")
                 and self.telegram_auth
             ):
-                self.config.set("session_path", self.telegram_auth.session_path)
-                self.config.save()
+                self._save_config_keys(
+                    {"session_path": self.telegram_auth.session_path}
+                )
         else:
             # Clear session data on logout
             if hasattr(self, "telegram_auth") and self.telegram_auth:

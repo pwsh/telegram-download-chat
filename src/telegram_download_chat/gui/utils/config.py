@@ -50,16 +50,34 @@ class ConfigManager:
         return data
 
     def load(self) -> None:
-        """Load configuration from file."""
-        if self.config_path.exists():
+        """Load configuration from file.
+
+        On a parse failure (e.g. a truncated file from an interrupted write)
+        the last-good backup is tried before falling back to an empty config,
+        so a corrupt file never silently discards the user's saved settings.
+        """
+        if not self.config_path.exists():
+            return
+        for path in (self.config_path, self.config_path.with_suffix(".yml.bak")):
+            if not path.exists():
+                continue
             try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    self.config = yaml.safe_load(f) or {"settings": {}}
-                    # Decode any binary data
-                    self.config = self._decode_binary(self.config)
+                with open(path, "r", encoding="utf-8") as f:
+                    loaded = yaml.safe_load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("config is not a mapping")
+                self.config = self._decode_binary(loaded)
+                if path != self.config_path:
+                    logging.warning(
+                        f"Recovered config from backup {path.name} after "
+                        f"{self.config_path.name} failed to load."
+                    )
+                return
             except Exception as e:
-                logging.error(f"Error loading config from {self.config_path}: {e}")
-                self.config = {"settings": {}}
+                logging.error(f"Error loading config from {path}: {e}")
+        # Both the primary and backup are unreadable — keep the default rather
+        # than overwrite; the caller's next save() will still back up the file.
+        self.config = {"settings": {}}
 
     def _encode_binary(self, data: Any) -> Any:
         """Recursively encode binary data in the config."""
@@ -112,28 +130,41 @@ class ConfigManager:
                     except Exception as e:
                         logging.warning(f"Could not serialize {key}: {e}")
 
-            # Save to file with explicit YAML tags for binary data
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                yaml.dump(
-                    config_to_save,
-                    f,
-                    default_flow_style=False,
-                    allow_unicode=True,
-                    sort_keys=False,
-                )
+            # Serialize first so a dump error never touches the real file.
+            payload = yaml.dump(
+                config_to_save,
+                default_flow_style=False,
+                allow_unicode=True,
+                sort_keys=False,
+            )
 
-        except Exception as e:
-            logging.error(f"Error saving config to {self.config_path}: {e}")
-            # Try to create a backup if the file is corrupted
+            # Back up the last known-good config *before* overwriting it, so a
+            # crash or a bad write is always recoverable (config.yml.bak).
             if self.config_path.exists():
-                backup_path = self.config_path.with_suffix(".bak")
                 try:
                     import shutil
 
-                    shutil.copy2(self.config_path, backup_path)
-                    logging.info(f"Created backup of config at {backup_path}")
+                    shutil.copy2(
+                        self.config_path, self.config_path.with_suffix(".yml.bak")
+                    )
                 except Exception as backup_error:
-                    logging.error(f"Failed to create backup: {backup_error}")
+                    logging.warning(f"Could not back up config: {backup_error}")
+
+            # Atomic write: fully write a temp file, then replace the target in
+            # one step. A kill/crash mid-write leaves the old file intact rather
+            # than a truncated (empty) config — the previous open("w") mode
+            # truncated the real file immediately and could lose everything.
+            import os
+
+            tmp_path = self.config_path.with_suffix(".yml.tmp")
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.config_path)
+
+        except Exception as e:
+            logging.error(f"Error saving config to {self.config_path}: {e}")
 
     def get(self, key: str, default: Any = None) -> Any:
         """Get a configuration value.

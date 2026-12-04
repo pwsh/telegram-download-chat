@@ -48,8 +48,11 @@ def test_checkbox_stylesheet_targets_unchecked_with_input_bg(qapp):
     assert "QCheckBox::indicator:unchecked" in sheet
     # Unchecked indicator background must equal the input background color.
     assert input_background_color() in sheet
-    # Checked state must not be overridden so it keeps its native appearance.
-    assert ":checked" not in sheet
+    # The checked state is now styled with the accent + an embedded checkmark
+    # for clear contrast (was previously left to the native style).
+    assert ":checked" in sheet
+    assert "#2AABEE" in sheet
+    assert "image:" in sheet
 
 
 def test_style_checkboxes_applies_sheet(qapp):
@@ -76,9 +79,30 @@ def test_download_tab_checkboxes_styled(qapp):
 
     for chk in (
         tab.debug_chk,
-        tab.overwrite_chk,
         tab.media_chk,
         tab.html_chk,
         tab.pdf_chk,
+        tab.comments_chk,
     ):
         assert "indicator:unchecked" in chk.styleSheet()
+
+
+def test_theme_styles_spinbox_arrows_high_contrast(qapp):
+    """Spin-box up/down arrows (message limit, last days, connection limits…)
+    are drawn in the theme's text color via embedded SVGs — the Fusion
+    defaults faded into the themed surface."""
+    from telegram_download_chat.gui.utils.styles import (
+        _DARK,
+        _LIGHT,
+        app_theme_stylesheet,
+    )
+
+    for dark, theme in ((False, _LIGHT), (True, _DARK)):
+        sheet = app_theme_stylesheet(dark)
+        assert "QSpinBox::up-arrow" in sheet
+        assert "QSpinBox::down-arrow" in sheet
+        assert "QDateEdit::up-button" in sheet  # date fields are spin boxes too
+        assert "QComboBox::down-arrow" in sheet
+        # Arrows are SVGs stroked in the theme's full-contrast text color.
+        encoded = theme["text"].replace("#", "%23")
+        assert encoded in sheet

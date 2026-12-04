@@ -11,6 +11,7 @@ from ..paths import (
     get_default_config,
     get_default_config_path,
 )
+from .log_files import CappedFileHandler
 
 
 class ConfigMixin:
@@ -116,7 +117,7 @@ class ConfigMixin:
             self.logger.removeHandler(handler)
 
         if log_file:
-            file_handler = logging.FileHandler(log_file, encoding="utf-8")
+            file_handler = CappedFileHandler(log_file)
             file_handler.setFormatter(formatter)
             self.logger.addHandler(file_handler)
 

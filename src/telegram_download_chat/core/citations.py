@@ -16,7 +16,7 @@ be resolved against the channel entity.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Set
 
 from telethon.errors import FloodWaitError
 
@@ -106,6 +106,7 @@ async def fetch_cited_messages(
     messages: Sequence[Any],
     *,
     silent: bool = False,
+    known_missing: Optional[Set[int]] = None,
 ) -> List[Any]:
     """Fetch messages referenced by replies but missing from ``messages``.
 
@@ -115,6 +116,8 @@ async def fetch_cited_messages(
         messages: The already-downloaded messages (dicts and/or Telethon
             objects).
         silent: Suppress info logging when True.
+        known_missing: Ids Telegram has already said no longer exist. They are
+            not requested again, and newly found ones are added to the set.
 
     Returns:
         A flat list of fetched message objects (those that resolved); empty when
@@ -126,7 +129,10 @@ async def fetch_cited_messages(
 
     logger = getattr(downloader, "logger", None)
 
-    missing_ids = collect_missing_cited_ids(messages)
+    known_missing = set() if known_missing is None else known_missing
+    missing_ids = [
+        i for i in collect_missing_cited_ids(messages) if i not in known_missing
+    ]
     if not missing_ids:
         return []
 
@@ -160,10 +166,9 @@ async def fetch_cited_messages(
             continue
         if not isinstance(result, (list, tuple)):
             result = [result]
-        for msg in result:
-            if msg is None:
-                continue
-            fetched.append(msg)
+        found = [msg for msg in result if msg is not None]
+        fetched.extend(found)
+        known_missing.update(set(chunk) - {_msg_id(msg) for msg in found})
 
     if logger is not None and not silent:
         logger.info(f"Fetched {len(fetched)} cited message(s)")

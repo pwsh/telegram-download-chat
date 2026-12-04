@@ -1,6 +1,14 @@
-"""Download tab for the Telegram Download Chat GUI."""
+"""Configuration tab (chat setup + download form) for the GUI.
 
-from typing import Any, Dict
+Chats are managed as a list of per-chat configurations: a selector combo with
+Add/Remove buttons, and every chat carrying its own enabled flag, download
+location, and download preferences (limits, dates, media/size limit, exports,
+comments, …). Pressing Start runs one CLI command per enabled chat; the live
+command preview shows them one per line.
+"""
+
+import logging
+from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QDate, QModelIndex, QPropertyAnimation, Qt, QTimer, Signal
 from PySide6.QtGui import QStandardItem, QStandardItemModel
@@ -24,6 +32,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from telegram_download_chat.core.chat_config import (
+    DEFAULT_CHAT_CONFIG,
+    chat_config_to_cli_args,
+)
+from telegram_download_chat.gui.widgets.command_preview import CommandPreview
 from telegram_download_chat.paths import get_downloads_dir
 
 # What a user can type in the "Chat" field. Single source of truth, rendered
@@ -31,36 +44,99 @@ from telegram_download_chat.paths import get_downloads_dir
 CHAT_HINT_ITEMS = [
     ("Saved Messages", "me"),
     ("User or group", "@username or a t.me/… link"),
+    ("Public channel", "@channelname or https://t.me/channelname"),
     ("Private chat / by id", "123456 (channel/supergroup: -100…)"),
+    (
+        "Private group by invite link",
+        "https://t.me/+AbCdEf123456 (you must be a member)",
+    ),
     ("Phone (must be in your contacts)", "+1234567890"),
     ("Whole folder", "folder:Work"),
     ("Convert an existing export", "path/to/messages.json"),
 ]
 
+# Worked examples shown in the collapsible help block.
+CHAT_HINT_EXAMPLES = [
+    (
+        "Download several channels in one run",
+        "@durov",
+        "Click <b>Add</b> to configure more chats — each keeps its own "
+        "settings (media, size limit, dates, …) and is downloaded one after "
+        "another. Untick <b>Enabled</b> to keep a chat configured but skip it.",
+    ),
+    (
+        "Keep an archive up to date",
+        "@mychannel",
+        "Leave the download mode on <b>Only new messages</b> and run again "
+        "whenever you like — the tool remembers the last downloaded message "
+        "and only fetches what's new.",
+    ),
+    (
+        "Grab last week of a busy group",
+        "@workgroup",
+        "Set <b>Last days</b> to 7 under Settings to fetch only the last "
+        "7 days of messages.",
+    ),
+    (
+        "Channel posts with comments and media",
+        "@newschannel",
+        "Tick <b>Download media</b> and <b>Download channel post comments</b>. "
+        "Use <b>Max file size</b> to skip huge videos (e.g. 50 MB).",
+    ),
+]
+
+# The per-chat config shape (DEFAULT_CHAT_CONFIG) and the config→CLI-args
+# mapping live in core.chat_config so the GUI and the headless --batch mode
+# stay in sync; re-exported here for backward compatibility.
+
 
 def _chat_hint_tooltip() -> str:
     """Plain-text hint for the Chat field tooltip."""
-    lines = ["What to type in Chat:"]
+    lines = ["What to type in the Chat ID/link field:"]
     lines += [f"• {label} — {example}" for label, example in CHAT_HINT_ITEMS]
     return "\n".join(lines)
 
 
 def _chat_hint_html() -> str:
-    """HTML hint for the collapsible help block."""
+    """HTML hint for the collapsible help block: accepted formats + examples."""
     rows = "".join(
         f"<li><b>{label}:</b> {example}</li>" for label, example in CHAT_HINT_ITEMS
     )
-    return f"<ul style='margin:4px 0 0; padding-left:18px;'>{rows}</ul>"
+    examples = "".join(
+        "<li><b>{title}</b><br/>"
+        "<code style='white-space:pre'>{chat}</code><br/>{note}</li>".format(
+            title=title, chat=chat.replace("\n", "<br/>"), note=note
+        )
+        for title, chat, note in CHAT_HINT_EXAMPLES
+    )
+    return (
+        "<p style='margin:4px 0 0;'><b>What the Chat ID/link field accepts.</b> "
+        "Use <b>Add</b>/<b>Remove</b> to manage several chats — each chat has "
+        "its own settings and download folder (default: a subfolder of your "
+        "Downloads folder named after the chat), and is downloaded in its own "
+        "run:</p>"
+        f"<ul style='margin:4px 0 0; padding-left:18px;'>{rows}</ul>"
+        "<p style='margin:8px 0 0;'><b>Examples</b></p>"
+        f"<ul style='margin:4px 0 0; padding-left:18px;'>{examples}</ul>"
+    )
 
 
 class DownloadTab(QWidget):
-    """Download tab for the Telegram Download Chat GUI."""
+    """Configuration tab: per-chat setup, global settings, run controls."""
 
-    # Signal emitted when the download starts
-    download_started = Signal(list, str)  # cmd_args, output_dir
+    # Emitted when the download starts: a list of job dicts, one per enabled
+    # chat: {"args": [...], "output": "<dir or ''>", "chat": "<identifier>"}.
+    download_started = Signal(list)
 
     # Signal emitted when the download is stopped
     download_stopped = Signal()
+
+    # Emitted when the configuration section is expanded/collapsed, so the
+    # main window can re-balance the splitter panes.
+    config_toggled = Signal(bool)  # expanded
+
+    # Emitted when global settings change (scheduler needs re-arming).
+    global_settings_changed = Signal()
 
     def __init__(self, parent=None):
         """Initialize the download tab.
@@ -69,6 +145,9 @@ class DownloadTab(QWidget):
             parent: Parent widget
         """
         super().__init__(parent)
+        self._chats: List[Dict[str, Any]] = [dict(DEFAULT_CHAT_CONFIG)]
+        self._current_index = 0
+        self._loading_form = False
         self._setup_ui()
         self._connect_signals()
         self._load_settings()
@@ -91,17 +170,360 @@ class DownloadTab(QWidget):
         layout.setContentsMargins(5, 5, 5, 5)
         layout.setSpacing(10)
 
-        # Chat input
-        self._setup_chat_input(layout)
+        # Collapsible configuration section header. Collapsing hides the whole
+        # form (chats, settings, command preview) leaving only Start/Stop and
+        # the progress bar — and shrinks the tab pane's minimum height so the
+        # splitter can be dragged small.
+        toggle_row = QHBoxLayout()
+        toggle_row.setContentsMargins(0, 0, 0, 0)
+        self.config_toggle_btn = QToolButton()
+        self.config_toggle_btn.setText("Configuration ▼")
+        self.config_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.config_toggle_btn.setAutoRaise(True)
+        font = self.config_toggle_btn.font()
+        font.setBold(True)
+        self.config_toggle_btn.setFont(font)
+        self.config_toggle_btn.setStyleSheet("QToolButton { border: none; }")
+        self.config_toggle_btn.clicked.connect(self.toggle_config)
+        toggle_row.addWidget(self.config_toggle_btn)
+
+        # Compact summary shown while collapsed ("2 of 3 chats enabled").
+        self.config_summary_label = QLabel("")
+        self.config_summary_label.setStyleSheet("color: #888888;")
+        toggle_row.addWidget(self.config_summary_label)
+        toggle_row.addStretch()
+        layout.addLayout(toggle_row)
+
+        # Everything configurable lives inside this collapsible widget.
+        self.config_widget = QWidget()
+        config_layout = QVBoxLayout(self.config_widget)
+        config_layout.setContentsMargins(0, 0, 0, 0)
+        config_layout.setSpacing(10)
+
+        # Global settings (apply to every chat): base folder + performance.
+        self._setup_global_settings(config_layout)
+
+        # Chat selector + per-chat fields
+        self._setup_chat_selector(config_layout)
 
         # Settings container
-        self._setup_settings_container(layout)
+        self._setup_settings_container(config_layout)
+
+        # Live CLI command preview (copyable; editable to override the form)
+        self.command_preview = CommandPreview()
+        config_layout.addWidget(self.command_preview)
+
+        # Where the selected chat's files will actually land. The CLI has no
+        # --output when a chat uses no explicit folder, so spell out the
+        # effective destination (global base folder + per-chat subfolder).
+        self.dest_label = QLabel("")
+        self.dest_label.setStyleSheet("color: #888888;")
+        self.dest_label.setWordWrap(True)
+        self.dest_label.setToolTip(
+            "The folder the selected chat downloads into. With no per-chat "
+            "folder set, files go to a subfolder (named after the chat) under "
+            "the global base download folder."
+        )
+        config_layout.addWidget(self.dest_label)
+        # Reflect base-folder edits live in the destination hint and the
+        # per-chat 'Save to folder' placeholder.
+        self.base_folder_edit.textChanged.connect(self._update_destination_hint)
+        self.base_folder_edit.textChanged.connect(self._update_output_placeholder)
+
+        layout.addWidget(self.config_widget)
 
         # Buttons
         self._setup_buttons(layout)
 
         # Add stretch to push everything to the top
         layout.addStretch()
+
+    def _setup_global_settings(self, parent_layout):
+        """Collapsible 'Global settings' group: base folder + performance.
+
+        These apply to every chat and persist to ``settings.*`` in the config
+        (base download folder, concurrency, speed limit). Concurrency is
+        live-adjustable — changing it affects a running download.
+        """
+        # Collapse header (same pattern as the Configuration toggle): an
+        # arrow button that shows/hides the settings form entirely.
+        self.global_toggle_btn = QToolButton()
+        self.global_toggle_btn.setText("Global settings (all chats) ▶")
+        self.global_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.global_toggle_btn.setAutoRaise(True)
+        gfont = self.global_toggle_btn.font()
+        gfont.setBold(True)
+        self.global_toggle_btn.setFont(gfont)
+        self.global_toggle_btn.setStyleSheet("QToolButton { border: none; }")
+        self.global_toggle_btn.clicked.connect(self._toggle_global_settings)
+        parent_layout.addWidget(self.global_toggle_btn)
+
+        self.global_settings_widget = QWidget()
+        form = QFormLayout(self.global_settings_widget)
+        form.setContentsMargins(14, 2, 8, 6)
+        form.setSpacing(6)
+
+        # Base download folder — used when a chat's "Save to folder" is empty.
+        self.base_folder_edit = QLineEdit()
+        self.base_folder_edit.setPlaceholderText(str(get_downloads_dir()))
+        self.base_folder_edit.setToolTip(
+            "Default download location. When a chat's 'Save to folder' is "
+            "empty, files go to a subfolder here named after the chat."
+        )
+        base_browse = QPushButton("Browse…")
+        base_browse.clicked.connect(self._browse_base_folder)
+        base_row = QHBoxLayout()
+        base_row.addWidget(self.base_folder_edit)
+        base_row.addWidget(base_browse)
+        form.addRow("Base download folder:", base_row)
+
+        self.concurrency_spin = QSpinBox()
+        self.concurrency_spin.setRange(1, 10)
+        self.concurrency_spin.setValue(5)
+        self.concurrency_spin.setMaximumWidth(120)
+        self.concurrency_spin.setToolTip(
+            "Media files downloaded at once (1–10). Changing this applies to "
+            "a running download within a few seconds."
+        )
+        self.concurrency_spin.valueChanged.connect(self._save_global_settings)
+        # Live effective value (differs from the setting when Telegram's rate
+        # limiting has stepped the run's parallelism down).
+        self.concurrency_live_label = QLabel("")
+        self.concurrency_live_label.setStyleSheet("color: #FF9800;")
+        conc_row = QHBoxLayout()
+        conc_row.addWidget(self.concurrency_spin)
+        conc_row.addWidget(self.concurrency_live_label)
+        conc_row.addStretch()
+        form.addRow("Concurrent downloads:", conc_row)
+
+        # Parallel connections per file (0 = auto: 8 for Premium, 2 otherwise).
+        self.parallel_conn_spin = QSpinBox()
+        self.parallel_conn_spin.setRange(0, 16)
+        self.parallel_conn_spin.setSpecialValueText("Auto")
+        self.parallel_conn_spin.setMaximumWidth(120)
+        self.parallel_conn_spin.setToolTip(
+            "Connections opened per file for parallel downloading (1–16). "
+            "Auto = 8 on a Premium account, 2 otherwise. Total in-flight "
+            "requests ≈ concurrent downloads × this; Telegram throttles "
+            "roughly beyond 16 total."
+        )
+        self.parallel_conn_spin.valueChanged.connect(self._save_global_settings)
+        self.parallel_live_label = QLabel("")
+        self.parallel_live_label.setStyleSheet("color: #FF9800;")
+        par_row = QHBoxLayout()
+        par_row.addWidget(self.parallel_conn_spin)
+        par_row.addWidget(self.parallel_live_label)
+        par_row.addStretch()
+        form.addRow("Parallel connections/file:", par_row)
+
+        # Aggregate view: configured vs currently-limited vs actively in use.
+        self.aggregate_conn_label = QLabel("")
+        self.aggregate_conn_label.setStyleSheet("color: #888888;")
+        self.aggregate_conn_label.setWordWrap(True)
+        form.addRow("Aggregate connections:", self.aggregate_conn_label)
+
+        self.speed_limit_spin = QSpinBox()
+        self.speed_limit_spin.setRange(0, 1000)
+        self.speed_limit_spin.setSuffix(" MB/s")
+        self.speed_limit_spin.setSpecialValueText("Unlimited")
+        self.speed_limit_spin.setMaximumWidth(140)
+        self.speed_limit_spin.valueChanged.connect(self._save_global_settings)
+        form.addRow("Download speed limit:", self.speed_limit_spin)
+
+        # Scheduled refresh: periodically re-run all enabled chats. With the
+        # default resume mode this only fetches new content.
+        self.auto_refresh_chk = QCheckBox(
+            "Automatically download new content from enabled chats"
+        )
+        self.auto_refresh_interval_combo = QComboBox()
+        for label, minutes in (
+            ("Every 15 minutes", 15),
+            ("Every 30 minutes", 30),
+            ("Every hour", 60),
+            ("Every 3 hours", 180),
+            ("Every 6 hours", 360),
+            ("Every 12 hours", 720),
+            ("Every 24 hours", 1440),
+        ):
+            self.auto_refresh_interval_combo.addItem(label, minutes)
+        self.auto_refresh_interval_combo.setCurrentIndex(2)  # Every hour
+        self.auto_refresh_interval_combo.setMaximumWidth(180)
+        self.auto_refresh_interval_combo.setEnabled(False)
+        self.auto_refresh_chk.toggled.connect(
+            self.auto_refresh_interval_combo.setEnabled
+        )
+        self.auto_refresh_chk.toggled.connect(self._save_global_settings)
+        self.auto_refresh_interval_combo.currentIndexChanged.connect(
+            self._save_global_settings
+        )
+        scheduler_row = QHBoxLayout()
+        scheduler_row.addWidget(self.auto_refresh_chk)
+        scheduler_row.addWidget(self.auto_refresh_interval_combo)
+        scheduler_row.addStretch()
+        form.addRow("Scheduled refresh:", scheduler_row)
+
+        self.base_folder_edit.editingFinished.connect(self._save_global_settings)
+        self.global_settings_widget.setVisible(False)  # collapsed by default
+        parent_layout.addWidget(self.global_settings_widget)
+        self._load_global_settings()
+
+    def _toggle_global_settings(self):
+        """Expand/collapse the global settings form."""
+        visible = self.global_settings_widget.isHidden()
+        self.global_settings_widget.setVisible(visible)
+        self.global_toggle_btn.setText(
+            "Global settings (all chats) ▼"
+            if visible
+            else "Global settings (all chats) ▶"
+        )
+
+    def _browse_base_folder(self):
+        directory = QFileDialog.getExistingDirectory(
+            self,
+            "Select Base Download Folder",
+            self.base_folder_edit.text().strip() or str(get_downloads_dir()),
+        )
+        if directory:
+            self.base_folder_edit.setText(directory)
+            self._save_global_settings()
+
+    def _load_global_settings(self):
+        self._loading_global = True
+        try:
+            from ..utils.config import ConfigManager
+
+            config = ConfigManager()
+            config.load()
+            self.base_folder_edit.setText(
+                str(config.get("settings.save_path", "") or "")
+            )
+            self.concurrency_spin.setValue(
+                int(config.get("settings.media_concurrency", 5) or 5)
+            )
+            self.parallel_conn_spin.setValue(
+                int(config.get("settings.media_parallel_connections", 0) or 0)
+            )
+            self.speed_limit_spin.setValue(
+                int(float(config.get("settings.media_speed_limit_mbps", 0) or 0))
+            )
+            self.auto_refresh_chk.setChecked(
+                bool(config.get("settings.auto_refresh_enabled", False))
+            )
+            minutes = int(
+                config.get("settings.auto_refresh_interval_minutes", 60) or 60
+            )
+            idx = self.auto_refresh_interval_combo.findData(minutes)
+            if idx >= 0:
+                self.auto_refresh_interval_combo.setCurrentIndex(idx)
+        except Exception as e:
+            logging.debug("Could not load global settings: %s", e)
+        finally:
+            self._loading_global = False
+
+    def _save_global_settings(self, *args):
+        # Guard against saves fired while _load_global_settings populates the
+        # widgets (each setValue would emit valueChanged).
+        if getattr(self, "_loading_global", False):
+            return
+        try:
+            from ..utils.config import ConfigManager
+
+            config = ConfigManager()
+            config.load()
+            base = self.base_folder_edit.text().strip()
+            if base:
+                config.set("settings.save_path", base)
+            config.set("settings.media_concurrency", self.concurrency_spin.value())
+            config.set(
+                "settings.media_parallel_connections", self.parallel_conn_spin.value()
+            )
+            config.set("settings.media_speed_limit_mbps", self.speed_limit_spin.value())
+            config.set(
+                "settings.auto_refresh_enabled", self.auto_refresh_chk.isChecked()
+            )
+            config.set(
+                "settings.auto_refresh_interval_minutes",
+                self.auto_refresh_interval_combo.currentData(),
+            )
+            config.save()
+            self.global_settings_changed.emit()
+        except Exception as e:
+            logging.debug("Could not save global settings: %s", e)
+
+    def set_connection_status(self, event: Dict[str, Any]) -> None:
+        """Render live connection telemetry from the running download.
+
+        Shows the effective (throttle-reduced) limits next to their settings
+        when they differ, plus an aggregate line: configured total, the
+        current in-flight ceiling, and what is actively in use right now.
+        """
+        files_limit = int(event.get("files_limit") or 0)
+        per_file = int(event.get("per_file") or 0)
+        conf_files = int(event.get("configured_files") or files_limit)
+        conf_pf = int(event.get("configured_per_file") or per_file)
+        active = int(event.get("active_files") or 0)
+        if files_limit and files_limit < conf_files:
+            self.concurrency_live_label.setText(
+                f"now {files_limit} (reduced by rate limiting)"
+            )
+        else:
+            self.concurrency_live_label.setText("")
+        if per_file and conf_pf and per_file < conf_pf:
+            self.parallel_live_label.setText(
+                f"now {per_file} (reduced by rate limiting)"
+            )
+        else:
+            self.parallel_live_label.setText("")
+        if files_limit and per_file:
+            self.aggregate_conn_label.setText(
+                f"configured {conf_files * conf_pf} "
+                f"({conf_files} files × {conf_pf}) • "
+                f"current limit {files_limit * per_file} "
+                f"({files_limit} × {per_file}) • "
+                f"in use {active * per_file} ({active} active file(s) × {per_file})"
+            )
+
+    def clear_connection_status(self) -> None:
+        """Reset the live connection labels between runs."""
+        self.concurrency_live_label.setText("")
+        self.parallel_live_label.setText("")
+        self.aggregate_conn_label.setText("")
+
+    def is_config_expanded(self) -> bool:
+        """Whether the configuration section is currently expanded."""
+        return not self.config_widget.isHidden()
+
+    def toggle_config(self):
+        """Toggle the collapsible configuration section."""
+        self.set_config_expanded(not self.is_config_expanded())
+
+    def set_config_expanded(self, expanded: bool):
+        """Show/hide the configuration section and update the header.
+
+        Args:
+            expanded: True to show the full form, False to leave only the
+                Start/Stop buttons and the progress bar visible.
+        """
+        expanded = bool(expanded)
+        if expanded == self.is_config_expanded():
+            return
+        self.config_widget.setVisible(expanded)
+        self.config_toggle_btn.setText(
+            "Configuration ▼" if expanded else "Configuration ▶"
+        )
+        self.config_summary_label.setText("" if expanded else self._config_summary())
+        self.config_toggled.emit(expanded)
+
+    def _config_summary(self) -> str:
+        """One-line summary of the configured chats for the collapsed header."""
+        named = [c for c in self._chats if (c.get("chat") or "").strip()]
+        enabled = [c for c in named if c.get("enabled", True)]
+        if not named:
+            return "no chats configured"
+        if len(named) == 1:
+            chat = (named[0].get("chat") or "").strip()
+            return chat if enabled else f"{chat} (disabled)"
+        return f"{len(enabled)} of {len(named)} chats enabled"
 
     def _chat_hint_flags(self):
         """Return ``(show_tooltip, show_help)`` for the Chat-field hint.
@@ -122,65 +544,90 @@ class DownloadTab(QWidget):
         except Exception:
             return False, True
 
-    def _setup_chat_input(self, parent_layout):
-        """Set up the chat input section.
+    def _setup_chat_selector(self, parent_layout):
+        """Set up the chat selector (combo + add/remove) and per-chat fields.
 
         Args:
-            parent_layout: Parent layout to add the chat input to
+            parent_layout: Parent layout to add the selector to
         """
         show_tooltip, show_help = self._chat_hint_flags()
         self.chat_info_btn = None
         self.chat_help_btn = None
         self.chat_help_label = None
 
-        form = QFormLayout()
-        form.setContentsMargins(5, 5, 5, 5)
-        form.setSpacing(10)
+        # Selector row: big label + combo + Add/Remove buttons.
+        selector_row = QHBoxLayout()
+        selector_row.setContentsMargins(5, 5, 5, 0)
+        selector_row.setSpacing(8)
 
-        # Chat label with larger font
-        chat_label = QLabel("Chat:")
+        chat_label = QLabel("Chats:")
         label_font = chat_label.font()
-        label_font.setPointSize(label_font.pointSize() * 2)
+        label_font.setPointSize(int(label_font.pointSize() * 1.6))
         chat_label.setFont(label_font)
+        selector_row.addWidget(chat_label)
 
-        # Chat input
-        self.chat_edit = QLineEdit()
-        font = self.chat_edit.font()
-        font.setPointSize(font.pointSize() * 2)
-        self.chat_edit.setFont(font)
-        self.chat_edit.setPlaceholderText("@username, link or chat_id")
-        self.chat_edit.setMinimumHeight(60)
-        self.chat_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-
-        # Label cell: "Chat:" plus an optional ⓘ info button with a tooltip.
         if show_tooltip:
-            tooltip = _chat_hint_tooltip()
-            self.chat_edit.setToolTip(tooltip)
-            label_cell = QWidget()
-            cell_layout = QHBoxLayout(label_cell)
-            cell_layout.setContentsMargins(0, 0, 0, 0)
-            cell_layout.setSpacing(4)
-            cell_layout.addWidget(chat_label)
             self.chat_info_btn = QToolButton()
             self.chat_info_btn.setText("ⓘ")
-            self.chat_info_btn.setToolTip(tooltip)
+            self.chat_info_btn.setToolTip(_chat_hint_tooltip())
             self.chat_info_btn.setCursor(Qt.PointingHandCursor)
             self.chat_info_btn.setAutoRaise(True)
             self.chat_info_btn.setStyleSheet(
                 "QToolButton { border: none; color: #168acd; }"
             )
-            # When the help block exists, clicking the icon toggles it too.
             if show_help:
                 self.chat_info_btn.clicked.connect(self._toggle_chat_help)
-            cell_layout.addWidget(self.chat_info_btn)
-            cell_layout.addStretch()
-            form.addRow(label_cell, self.chat_edit)
-        else:
-            form.addRow(chat_label, self.chat_edit)
+            selector_row.addWidget(self.chat_info_btn)
 
-        parent_layout.addLayout(form)
+        self.chat_combo = QComboBox()
+        self.chat_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.chat_combo.setToolTip("Configured chats — each has its own settings")
+        selector_row.addWidget(self.chat_combo, 1)
 
-        # Collapsible "How to fill this?" help block under the field.
+        self.add_chat_btn = QPushButton("Add")
+        self.add_chat_btn.setToolTip("Add a new chat configuration")
+        selector_row.addWidget(self.add_chat_btn)
+
+        self.remove_chat_btn = QPushButton("Remove")
+        self.remove_chat_btn.setToolTip("Remove the selected chat configuration")
+        selector_row.addWidget(self.remove_chat_btn)
+
+        parent_layout.addLayout(selector_row)
+
+        # Per-chat fields: identifier, enabled flag, download location.
+        chat_form = QFormLayout()
+        chat_form.setContentsMargins(5, 0, 5, 0)
+        chat_form.setSpacing(6)
+
+        self.chat_id_edit = QLineEdit()
+        id_font = self.chat_id_edit.font()
+        id_font.setPointSize(int(id_font.pointSize() * 1.5))
+        self.chat_id_edit.setFont(id_font)
+        self.chat_id_edit.setPlaceholderText("@username, link or chat_id")
+        self.chat_id_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        if show_tooltip:
+            self.chat_id_edit.setToolTip(_chat_hint_tooltip())
+        chat_form.addRow("Chat ID/link:", self.chat_id_edit)
+
+        self.enabled_chk = QCheckBox("Download this chat when Start is pressed")
+        self.enabled_chk.setChecked(True)
+        chat_form.addRow("Enabled:", self.enabled_chk)
+
+        self.chat_output_edit = QLineEdit()
+        self.chat_output_edit.setPlaceholderText(self._output_placeholder_text())
+        self.chat_output_edit.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Preferred
+        )
+        browse_btn = QPushButton("Browse…")
+        browse_btn.clicked.connect(self._browse_chat_output)
+        output_row = QHBoxLayout()
+        output_row.addWidget(self.chat_output_edit)
+        output_row.addWidget(browse_btn)
+        chat_form.addRow("Save to folder:", output_row)
+
+        parent_layout.addLayout(chat_form)
+
+        # Collapsible "How to fill this?" help block under the fields.
         if show_help:
             self.chat_help_btn = QToolButton()
             self.chat_help_btn.setText("ⓘ How to fill this? ▶")
@@ -258,10 +705,10 @@ class DownloadTab(QWidget):
         # Add settings widget to the layout
         settings_layout.addWidget(self.settings_widget)
 
-        # Sort order
+        # Sort order (oldest-first is the default and the natural chat order).
         self.sort_combo = QComboBox()
-        self.sort_combo.addItem("Ascending", "asc")
-        self.sort_combo.addItem("Descending", "desc")
+        self.sort_combo.addItem("Oldest first", "asc")
+        self.sort_combo.addItem("Newest first", "desc")
         self.sort_combo.setCurrentIndex(0)
         self.sort_combo.setMaximumWidth(200)
         settings_form.addRow("Sort order:", self.sort_combo)
@@ -274,18 +721,6 @@ class DownloadTab(QWidget):
         self.split_combo.addItem("By Topic", "topics")
         self.split_combo.setMaximumWidth(200)
         settings_form.addRow("Split output:", self.split_combo)
-
-        # Output file selection
-        self.output_edit = QLineEdit()
-        self.output_edit.setPlaceholderText("Leave empty to use chat name")
-        self.output_edit.setMinimumWidth(200)
-        self.output_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        btn_out = QPushButton("Browse…")
-        btn_out.clicked.connect(self._browse_output)
-        h = QHBoxLayout()
-        h.addWidget(self.output_edit)
-        h.addWidget(btn_out)
-        settings_form.addRow("Output file:", h)
 
         # Limit messages
         self.limit_spin = QSpinBox()
@@ -310,14 +745,14 @@ class DownloadTab(QWidget):
         self.from_edit.setDate(self.from_edit.minimumDate())
         self.from_edit.setMaximumWidth(200)
 
-        min_clear_btn = QPushButton("\u00d7")
+        min_clear_btn = QPushButton("×")
         min_clear_btn.setFixedSize(24, 24)
         min_clear_btn.setToolTip("Clear min date")
         min_clear_btn.clicked.connect(
             lambda: self.until_edit.setDate(self.until_edit.minimumDate())
         )
 
-        max_clear_btn = QPushButton("\u00d7")
+        max_clear_btn = QPushButton("×")
         max_clear_btn.setFixedSize(24, 24)
         max_clear_btn.setToolTip("Clear max date")
         max_clear_btn.clicked.connect(
@@ -334,6 +769,18 @@ class DownloadTab(QWidget):
         dates_layout.addWidget(max_clear_btn)
         dates_layout.addStretch()
         settings_form.addRow("Dates:", dates_layout)
+
+        # Visible marker for the per-chat incomplete flag: while set, the
+        # only-new-messages min-date advance is paused — without this label
+        # the pause is invisible and a non-moving min date looks like a bug.
+        self.incomplete_label = QLabel(
+            "⚠ Incomplete earlier content — min-date advance paused until a "
+            "clean completed run or 'Retrieve missing'"
+        )
+        self.incomplete_label.setStyleSheet("color: #e6a817;")
+        self.incomplete_label.setWordWrap(True)
+        self.incomplete_label.setVisible(False)
+        settings_form.addRow("", self.incomplete_label)
 
         # Last days
         self.last_days_spin = QSpinBox()
@@ -361,13 +808,133 @@ class DownloadTab(QWidget):
         self.debug_chk = QCheckBox("Enable debug mode")
         settings_form.addRow("Debug mode:", self.debug_chk)
 
-        # Overwrite
-        self.overwrite_chk = QCheckBox("Replace existing files")
-        settings_form.addRow("Overwrite:", self.overwrite_chk)
+        # Download mode: incremental (resume — only new messages) vs full
+        # re-download (--overwrite). Incremental is the default: the tool
+        # remembers the newest saved message per chat and fetches only newer.
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Only new messages (resume)", "resume")
+        self.mode_combo.addItem("Re-download everything (overwrite)", "overwrite")
+        self.mode_combo.addItem(
+            "Retrieve missing / fix corrupt files (repair)", "repair"
+        )
+        self.mode_combo.setToolTip(
+            "Only new messages: keeps what is already downloaded and appends "
+            "anything newer.\nRe-download everything: replaces the existing "
+            "output files.\nRepair: re-walk the FULL history (the date window "
+            "is ignored — the min date doubles as the only-new-messages "
+            "cursor), re-validate every downloaded file (size + recorded "
+            "hash), and re-download any that are missing, corrupt, or "
+            "hash-mismatched."
+        )
+        self.mode_combo.setMaximumWidth(320)
+        settings_form.addRow("Download mode:", self.mode_combo)
 
-        # Download media
-        self.media_chk = QCheckBox("Download images, videos, audio and all other files")
-        settings_form.addRow("Download media:", self.media_chk)
+        # Exclude specific senders from the whole download.
+        self.exclude_users_edit = QLineEdit()
+        self.exclude_users_edit.setPlaceholderText(
+            "sender ids, comma-separated (e.g. 12345, user6789)"
+        )
+        self.exclude_users_edit.setToolTip(
+            "Messages from these senders (and their media) are dropped before "
+            "saving. Accepts numeric ids, the user12345 form, or @-prefixed."
+        )
+        settings_form.addRow("Exclude users:", self.exclude_users_edit)
+
+        # Download media checkbox with its extra toggles.
+        self.media_chk = QCheckBox("Download media")
+        self.verify_hashes_chk = QCheckBox("Verify hashes")
+        self.verify_hashes_chk.setToolTip(
+            "Check every downloaded file against Telegram's SHA-256 chunk "
+            "hashes right after transfer (corrupt files are deleted and "
+            "re-fetched next run), and record each file's SHA-256 in "
+            "attachments/.hashes.json so integrity can be re-checked later "
+            "without the API. Also makes the Verify button deep-check file "
+            "contents."
+        )
+        self.verify_hashes_chk.setEnabled(False)
+        self.media_chk.toggled.connect(self.verify_hashes_chk.setEnabled)
+        self.dedup_chk = QCheckBox("Skip duplicates")
+        self.dedup_chk.setToolTip(
+            "When the same file was posted in several messages, download it "
+            "once and reuse it for the duplicates (matched by Telegram's "
+            "document id — recognized before any bytes transfer)."
+        )
+        self.dedup_chk.setEnabled(False)
+        self.media_chk.toggled.connect(self.dedup_chk.setEnabled)
+        media_layout = QHBoxLayout()
+        media_layout.addWidget(self.media_chk)
+        media_layout.addWidget(self.verify_hashes_chk)
+        media_layout.addWidget(self.dedup_chk)
+        media_layout.addStretch()
+        settings_form.addRow("Download media:", media_layout)
+
+        # Per-type media selection: which categories to download. Each is on
+        # unless unchecked; unchecked types map to --media-skip-types. Enabled
+        # only while media downloading is on.
+        self.media_type_chks: Dict[str, QCheckBox] = {}
+        types_layout = QHBoxLayout()
+        for key, label in (
+            ("media_images", "Images"),
+            ("media_videos", "Videos"),
+            ("media_audio", "Audio"),
+            ("media_documents", "Documents"),
+            ("media_archives", "Archives"),
+            ("media_stickers", "Stickers"),
+            ("media_polls", "Polls"),
+            ("media_other", "Other files"),
+        ):
+            chk = QCheckBox(label)
+            chk.setChecked(True)
+            chk.setEnabled(False)
+            self.media_chk.toggled.connect(chk.setEnabled)
+            self.media_type_chks[key] = chk
+            types_layout.addWidget(chk)
+        types_layout.addStretch()
+        settings_form.addRow("Media types:", types_layout)
+
+        # Media file-size bounds on their own row.
+        self.media_max_size_spin = QSpinBox()
+        self.media_max_size_spin.setRange(0, 100000)
+        self.media_max_size_spin.setSuffix(" MB")
+        self.media_max_size_spin.setSpecialValueText("No max")
+        self.media_max_size_spin.setMaximumWidth(120)
+        self.media_max_size_spin.setEnabled(False)
+        self.media_max_size_spin.setToolTip(
+            "Skip media files larger than this (0 = no maximum)."
+        )
+        self.media_min_size_spin = QSpinBox()
+        self.media_min_size_spin.setRange(0, 100000)
+        self.media_min_size_spin.setSuffix(" MB")
+        self.media_min_size_spin.setSpecialValueText("No min")
+        self.media_min_size_spin.setMaximumWidth(120)
+        self.media_min_size_spin.setEnabled(False)
+        self.media_min_size_spin.setToolTip(
+            "Skip media files smaller than this (0 = no minimum) — useful for "
+            "excluding thumbnails and tiny files."
+        )
+        self.media_chk.toggled.connect(self.media_max_size_spin.setEnabled)
+        self.media_chk.toggled.connect(self.media_min_size_spin.setEnabled)
+        size_layout = QHBoxLayout()
+        size_layout.addWidget(QLabel("Min:"))
+        size_layout.addWidget(self.media_min_size_spin)
+        size_layout.addSpacing(12)
+        size_layout.addWidget(QLabel("Max:"))
+        size_layout.addWidget(self.media_max_size_spin)
+        size_layout.addStretch()
+        settings_form.addRow("Media file size:", size_layout)
+
+        # Filename extensions to always skip (independent of the type filter).
+        self.media_skip_ext_edit = QLineEdit()
+        self.media_skip_ext_edit.setPlaceholderText(
+            "e.g. webp, tgs, mp4 — comma-separated (leading dot/case ignored)"
+        )
+        self.media_skip_ext_edit.setEnabled(False)
+        self.media_skip_ext_edit.setToolTip(
+            "Never download files with these extensions, even if their type is "
+            "enabled above."
+        )
+        self.media_chk.toggled.connect(self.media_skip_ext_edit.setEnabled)
+        settings_form.addRow("Always skip extensions:", self.media_skip_ext_edit)
 
         # HTML export
         self.html_chk = QCheckBox("Telegram-style interactive HTML")
@@ -401,12 +968,15 @@ class DownloadTab(QWidget):
 
         style_checkboxes(
             [
+                self.enabled_chk,
                 self.debug_chk,
-                self.overwrite_chk,
                 self.media_chk,
+                self.verify_hashes_chk,
+                self.dedup_chk,
                 self.html_chk,
                 self.pdf_chk,
                 self.comments_chk,
+                *self.media_type_chks.values(),
             ],
             self,
         )
@@ -417,7 +987,7 @@ class DownloadTab(QWidget):
 
         # Add settings item with proper styling
         self.settings_item = QStandardItem(
-            "Settings ▶"
+            "Settings for this chat ▶"
         )  # Add arrow indicator (collapsed state)
         self.settings_item.setCheckable(False)
         self.settings_item.setSelectable(True)
@@ -441,13 +1011,18 @@ class DownloadTab(QWidget):
         self.settings_widget.setVisible(False)
 
     def _setup_buttons(self, parent_layout):
-        """Set up the buttons and progress bar.
+        """Build the Start/Verify/Stop action bar.
+
+        The bar is exposed as ``self.action_bar`` so the main window can host
+        it under the persistent status header (visible on every tab). When
+        used standalone (tests) it is added to ``parent_layout``.
 
         Args:
-            parent_layout: Parent layout to add the buttons to
+            parent_layout: Fallback layout for standalone use.
         """
         # Button container
         btn_layout = QHBoxLayout()
+        btn_layout.setContentsMargins(6, 2, 6, 2)
         btn_layout.setSpacing(10)
 
         # Start button
@@ -478,12 +1053,39 @@ class DownloadTab(QWidget):
         """)
         btn_layout.addWidget(self.start_btn)
 
-        # Add a simple loading indicator (ellipsis)
-        self.loading_label = QLabel("")
-        self.loading_label.setFixedSize(24, 24)
-        self.loading_label.setAlignment(Qt.AlignCenter)
-        self.loading_label.hide()
-        btn_layout.addWidget(self.loading_label)
+        # Verify button: audit the enabled chats against Telegram instead of
+        # downloading (same jobs with --verify; results appear in the log).
+        self.verify_btn = QPushButton("Verify")
+        self.verify_btn.setFixedHeight(40)
+        self.verify_btn.setCursor(Qt.PointingHandCursor)
+        self.verify_btn.setToolTip(
+            "Check that all messages and attachments for the configured date "
+            "range have been downloaded (nothing is downloaded during the "
+            "check). Results appear in the log; run Start Download afterwards "
+            "to fetch anything reported missing."
+        )
+        self.verify_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2AABEE;
+                color: white;
+                border: none;
+                border-radius: 4px;
+                font-weight: bold;
+                padding: 8px 16px;
+                min-width: 90px;
+            }
+            QPushButton:disabled {
+                background-color: #666666;
+                color: #aaaaaa;
+            }
+            QPushButton:hover:enabled {
+                background-color: #229ED9;
+            }
+            QPushButton:pressed:enabled {
+                background-color: #1d8dc4;
+            }
+        """)
+        btn_layout.addWidget(self.verify_btn)
 
         # Stop button
         self.stop_btn = QPushButton("Stop")
@@ -519,41 +1121,486 @@ class DownloadTab(QWidget):
         # Add stretch to push buttons to the left
         btn_layout.addStretch()
 
-        # Create a container for the buttons
-        button_container = QWidget()
-        button_container.setLayout(btn_layout)
+        # Persistent action bar — the main window reparents this under the
+        # status header so the buttons are visible on any tab.
+        self.action_bar = QWidget()
+        self.action_bar.setLayout(btn_layout)
+        parent_layout.addWidget(self.action_bar)
 
-        # Add button container to parent
-        parent_layout.addWidget(button_container)
+        # Run status (stage + progress) is shown in the window's persistent
+        # header above the tabs. The tab delegates to it; a private header is
+        # created here so the tab works standalone (and in tests), and the
+        # main window replaces it with the shared one.
+        from ..widgets.status_header import StatusHeader
 
-        # Add progress bar with enhanced styling
-        self.progress = QProgressBar()
-        self.progress.setTextVisible(True)
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setFormat("Idle")
-        self.progress.setVisible(False)
-
-        # Custom progress bar styling (shared green styling, see gui.utils.styles)
-        from ..utils.styles import style_progress_bar
-
-        style_progress_bar(self.progress)
-
-        # Animation for indeterminate progress
-        self.progress_animation = QPropertyAnimation(self.progress, b"value")
-        self.progress_animation.setDuration(2000)
-        self.progress_animation.setStartValue(0)
-        self.progress_animation.setEndValue(100)
-        self.progress_animation.setLoopCount(-1)  # Infinite loop
-
-        parent_layout.addWidget(self.progress)
+        self.status_header = StatusHeader()
 
     def _connect_signals(self):
         """Connect signals to slots."""
         self.settings_tree.clicked.connect(self.toggle_settings_visibility)
         self.start_btn.clicked.connect(self.start_download)
+        self.verify_btn.clicked.connect(self.start_verify)
         self.stop_btn.clicked.connect(self.stop_download)
-        self.chat_edit.returnPressed.connect(self.start_download)
+
+        self.chat_combo.currentIndexChanged.connect(self._on_chat_selected)
+        self.add_chat_btn.clicked.connect(self.add_chat)
+        self.remove_chat_btn.clicked.connect(self.remove_chat)
+
+        # Any form change writes through to the selected chat's config and
+        # refreshes the command preview.
+        for signal in (
+            self.chat_id_edit.textChanged,
+            self.chat_output_edit.textChanged,
+            self.subchat_edit.textChanged,
+            self.user_edit.textChanged,
+            self.limit_spin.valueChanged,
+            self.last_days_spin.valueChanged,
+            self.media_max_size_spin.valueChanged,
+            self.media_min_size_spin.valueChanged,
+            self.media_skip_ext_edit.textChanged,
+            self.exclude_users_edit.textChanged,
+            self.from_edit.dateChanged,
+            self.until_edit.dateChanged,
+            self.sort_combo.currentIndexChanged,
+            self.split_combo.currentIndexChanged,
+            self.mode_combo.currentIndexChanged,
+            self.comments_limit_combo.currentIndexChanged,
+            self.enabled_chk.toggled,
+            self.debug_chk.toggled,
+            self.media_chk.toggled,
+            self.verify_hashes_chk.toggled,
+            self.dedup_chk.toggled,
+            self.html_chk.toggled,
+            self.pdf_chk.toggled,
+            self.comments_chk.toggled,
+            *(chk.toggled for chk in self.media_type_chks.values()),
+        ):
+            signal.connect(self._on_form_changed)
+
+        self._refresh_chat_combo()
+        self._chat_to_form(self._chats[self._current_index])
+        self._update_command_preview()
+
+    # ------------------------------------------------------------------
+    # Chat list management
+    # ------------------------------------------------------------------
+
+    def _combo_label(self, cfg: Dict[str, Any]) -> str:
+        """Display label for a chat config in the selector combo."""
+        label = (cfg.get("chat") or "").strip() or "(new chat)"
+        if not cfg.get("enabled", True):
+            label += " — disabled"
+        return label
+
+    def _refresh_chat_combo(self):
+        """Rebuild the selector combo from the chats list."""
+        self._loading_form = True
+        try:
+            self.chat_combo.clear()
+            for cfg in self._chats:
+                self.chat_combo.addItem(self._combo_label(cfg))
+            self._current_index = max(0, min(self._current_index, len(self._chats) - 1))
+            self.chat_combo.setCurrentIndex(self._current_index)
+        finally:
+            self._loading_form = False
+
+    def _on_chat_selected(self, index: int):
+        """Switch the form to the chat selected in the combo."""
+        if self._loading_form or index < 0 or index >= len(self._chats):
+            return
+        if index == self._current_index:
+            return
+        self._current_index = index
+        self._chat_to_form(self._chats[index])
+        self._update_command_preview()
+
+    def add_chat(self):
+        """Append a new chat configuration and select it for editing."""
+        self._chats.append(dict(DEFAULT_CHAT_CONFIG))
+        self._current_index = len(self._chats) - 1
+        self._refresh_chat_combo()
+        self._chat_to_form(self._chats[self._current_index])
+        self._update_command_preview()
+        self.chat_id_edit.setFocus()
+
+    def remove_chat(self):
+        """Remove the selected chat configuration."""
+        if not self._chats:
+            return
+        del self._chats[self._current_index]
+        if not self._chats:
+            self._chats.append(dict(DEFAULT_CHAT_CONFIG))
+        self._current_index = min(self._current_index, len(self._chats) - 1)
+        self._refresh_chat_combo()
+        self._chat_to_form(self._chats[self._current_index])
+        self._update_command_preview()
+
+    def _on_form_changed(self, *args):
+        """Write form edits through to the selected chat and refresh preview."""
+        if self._loading_form:
+            return
+        cfg = self._chats[self._current_index]
+        self._form_to_chat(cfg)
+        # Keep the combo label in sync with identifier/enabled edits.
+        self._loading_form = True
+        try:
+            self.chat_combo.setItemText(self._current_index, self._combo_label(cfg))
+        finally:
+            self._loading_form = False
+        self._update_command_preview()
+        # Persist shortly after the last edit so changes survive even without
+        # starting a download (debounced to avoid a write per keystroke).
+        self._schedule_persist()
+
+    def _schedule_persist(self):
+        """Debounced disk save of the per-chat settings."""
+        timer = getattr(self, "_persist_timer", None)
+        if timer is None:
+            timer = self._persist_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._save_settings)
+        timer.start(600)
+
+    def _form_to_chat(self, cfg: Dict[str, Any]):
+        """Read the form widgets into a chat config dict."""
+        cfg.update(
+            {
+                "chat": self.chat_id_edit.text().strip(),
+                "enabled": self.enabled_chk.isChecked(),
+                "output_dir": self.chat_output_edit.text().strip(),
+                "limit": self.limit_spin.value(),
+                "from_date": (
+                    self.from_edit.date().toString("yyyy-MM-dd")
+                    if self._is_date_set(self.from_edit)
+                    else ""
+                ),
+                "last_days": self.last_days_spin.value(),
+                "until": (
+                    self.until_edit.date().toString("yyyy-MM-dd")
+                    if self._is_date_set(self.until_edit)
+                    else ""
+                ),
+                "subchat": self.subchat_edit.text().strip(),
+                "user": self.user_edit.text().strip(),
+                "sort": self.sort_combo.currentData() or "asc",
+                "split": self.split_combo.currentData() or "",
+                "debug": self.debug_chk.isChecked(),
+                "overwrite": self.mode_combo.currentData() == "overwrite",
+                "repair": self.mode_combo.currentData() == "repair",
+                "exclude_users": self.exclude_users_edit.text().strip(),
+                "media": self.media_chk.isChecked(),
+                "media_max_size_mb": self.media_max_size_spin.value(),
+                "media_min_size_mb": self.media_min_size_spin.value(),
+                "media_skip_extensions": self.media_skip_ext_edit.text().strip(),
+                "verify_hashes": self.verify_hashes_chk.isChecked(),
+                "dedup": self.dedup_chk.isChecked(),
+                "html": self.html_chk.isChecked(),
+                "pdf": self.pdf_chk.isChecked(),
+                "comments": self.comments_chk.isChecked(),
+                "comments_limit": self.comments_limit_combo.currentData(),
+            }
+        )
+        for key, chk in self.media_type_chks.items():
+            cfg[key] = chk.isChecked()
+
+    def _chat_to_form(self, cfg: Dict[str, Any]):
+        """Populate the form widgets from a chat config dict."""
+        self._loading_form = True
+        try:
+            self.chat_id_edit.setText(cfg.get("chat", ""))
+            self.enabled_chk.setChecked(bool(cfg.get("enabled", True)))
+            self.chat_output_edit.setText(cfg.get("output_dir", ""))
+
+            self.limit_spin.setValue(int(cfg.get("limit") or 0))
+            self.last_days_spin.setValue(int(cfg.get("last_days") or 0))
+
+            from_date = cfg.get("from_date") or ""
+            if from_date:
+                date = QDate.fromString(from_date, "yyyy-MM-dd")
+                self.from_edit.setDate(
+                    date if date.isValid() else self.from_edit.minimumDate()
+                )
+            else:
+                self.from_edit.setDate(self.from_edit.minimumDate())
+
+            until = cfg.get("until") or ""
+            if until:
+                date = QDate.fromString(until, "yyyy-MM-dd")
+                self.until_edit.setDate(
+                    date if date.isValid() else self.until_edit.minimumDate()
+                )
+            else:
+                self.until_edit.setDate(self.until_edit.minimumDate())
+            self._update_incomplete_label(cfg)
+
+            self.subchat_edit.setText(cfg.get("subchat", ""))
+            self.user_edit.setText(cfg.get("user", ""))
+
+            sort_index = self.sort_combo.findData(cfg.get("sort") or "asc")
+            self.sort_combo.setCurrentIndex(sort_index if sort_index >= 0 else 0)
+
+            split_by = cfg.get("split") or None
+            split_index = self.split_combo.findData(split_by)
+            if split_index < 0:
+                split_index = self.split_combo.findData(None)
+            self.split_combo.setCurrentIndex(split_index)
+
+            self.debug_chk.setChecked(bool(cfg.get("debug", False)))
+            self._set_download_mode(cfg)
+            self.exclude_users_edit.setText(cfg.get("exclude_users", "") or "")
+            self.media_chk.setChecked(bool(cfg.get("media", False)))
+            try:
+                self.media_max_size_spin.setValue(
+                    int(cfg.get("media_max_size_mb") or 0)
+                )
+            except (TypeError, ValueError):
+                self.media_max_size_spin.setValue(0)
+            try:
+                self.media_min_size_spin.setValue(
+                    int(cfg.get("media_min_size_mb") or 0)
+                )
+            except (TypeError, ValueError):
+                self.media_min_size_spin.setValue(0)
+            self.media_skip_ext_edit.setText(cfg.get("media_skip_extensions", "") or "")
+            for key, chk in self.media_type_chks.items():
+                # Back-compat: a legacy skip_images=True config unchecks Images.
+                default = not (key == "media_images" and cfg.get("skip_images"))
+                chk.setChecked(bool(cfg.get(key, default)))
+            self.verify_hashes_chk.setChecked(bool(cfg.get("verify_hashes", False)))
+            self.dedup_chk.setChecked(bool(cfg.get("dedup", False)))
+            self.html_chk.setChecked(bool(cfg.get("html", False)))
+            self.pdf_chk.setChecked(bool(cfg.get("pdf", False)))
+            self.comments_chk.setChecked(bool(cfg.get("comments", False)))
+            self._set_comments_limit(cfg.get("comments_limit"))
+        finally:
+            self._loading_form = False
+
+    def _update_command_preview(self, *args):
+        """Show the command for the currently selected chat only."""
+        cfg = self._chats[self._current_index]
+        if (cfg.get("chat") or "").strip():
+            self.command_preview.set_commands([chat_config_to_cli_args(cfg)])
+        else:
+            self.command_preview.set_commands([])
+        self._update_destination_hint()
+
+    def _current_base_folder(self) -> str:
+        """The effective global base download folder (configured or default)."""
+        base = ""
+        if hasattr(self, "base_folder_edit"):
+            base = self.base_folder_edit.text().strip()
+        return base or str(get_downloads_dir())
+
+    def _output_placeholder_text(self) -> str:
+        """Placeholder for the per-chat 'Save to folder' field.
+
+        Reflects the global base download folder so an empty per-chat folder
+        clearly shows where files go: ``<base folder>/<chat name>``.
+        """
+        base = self._current_base_folder().rstrip("/\\")
+        sep = "\\" if ("\\" in base and "/" not in base) else "/"
+        return f"Default: {base}{sep}<chat name>"
+
+    def _update_output_placeholder(self, *args):
+        """Refresh the 'Save to folder' placeholder when the base changes."""
+        if hasattr(self, "chat_output_edit"):
+            self.chat_output_edit.setPlaceholderText(self._output_placeholder_text())
+
+    def _update_destination_hint(self, *args):
+        """Spell out where the selected chat's files will be saved.
+
+        The CLI omits ``--output`` for a chat with no explicit folder, so the
+        command preview alone does not reveal the destination. This makes the
+        effective path visible: the per-chat folder if set, otherwise a
+        subfolder named after the chat under the global base folder.
+        """
+        if not hasattr(self, "dest_label"):
+            return
+        cfg = self._chats[self._current_index]
+        if not (cfg.get("chat") or "").strip():
+            self.dest_label.setText("")
+            return
+        explicit = (cfg.get("output_dir") or "").strip()
+        if explicit:
+            self.dest_label.setText(f"⤓ Saves to: {explicit}")
+            return
+        base = self._current_base_folder()
+        sep = "\\" if ("\\" in base and "/" not in base) else "/"
+        self.dest_label.setText(
+            f"⤓ Saves to: {base.rstrip('/\\')}{sep}<chat name>{sep}  "
+            "(subfolder under the global base folder)"
+        )
+
+    # ------------------------------------------------------------------
+    # Settings persistence
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _migrate_legacy_settings(settings: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Build per-chat configs from pre-list settings (single chat field).
+
+        The old form stored one shared settings set plus a ``chat`` string
+        (possibly multiple identifiers separated by newlines/commas). Each
+        identifier becomes its own chat config inheriting those settings.
+        """
+        chats = []
+        text = str(settings.get("chat") or "")
+        identifiers = [
+            part.strip()
+            for part in text.replace(",", "\n").splitlines()
+            if part.strip()
+        ]
+        for identifier in identifiers or [""]:
+            cfg = dict(DEFAULT_CHAT_CONFIG)
+            for key in cfg:
+                if key in ("chat", "enabled", "output_dir"):
+                    continue
+                if key in settings and settings[key] is not None:
+                    cfg[key] = settings[key]
+            cfg["chat"] = identifier
+            chats.append(cfg)
+        return chats
+
+    def _set_chats(self, chats: List[Dict[str, Any]], current: int = 0):
+        """Install a chats list (sanitized) and refresh the UI."""
+        sanitized = []
+        for cfg in chats:
+            if not isinstance(cfg, dict):
+                continue
+            merged = dict(DEFAULT_CHAT_CONFIG)
+            merged.update(cfg)
+            sanitized.append(merged)
+        if not sanitized:
+            sanitized = [dict(DEFAULT_CHAT_CONFIG)]
+        self._chats = sanitized
+        self._current_index = max(0, min(int(current or 0), len(sanitized) - 1))
+        self._refresh_chat_combo()
+        self._chat_to_form(self._chats[self._current_index])
+        self._update_command_preview()
+
+    def _update_incomplete_label(self, cfg) -> None:
+        """Show/hide the amber incomplete marker for the selected chat."""
+        label = getattr(self, "incomplete_label", None)
+        if label is not None:
+            label.setVisible(bool(cfg and cfg.get("incomplete")))
+
+    def _find_chat(self, chat_identifier: str):
+        """The chat config dict matching an identifier, or ``None``."""
+        ident = (chat_identifier or "").strip()
+        if not ident:
+            return None
+        for cfg in self._chats:
+            if (cfg.get("chat") or "").strip() == ident:
+                return cfg
+        return None
+
+    def chat_is_only_new(self, chat_identifier: str) -> bool:
+        """True when the chat runs in the default 'only new messages' mode."""
+        target = self._find_chat(chat_identifier)
+        return target is not None and not (
+            target.get("overwrite") or target.get("repair")
+        )
+
+    def advance_only_new_window(self, chat_identifier: str, newest_date: str):
+        """Advance a chat's min date after a fully-completed 'only new' run.
+
+        Sets the chat's min date (``until``) to the day before its most recent
+        message so the next run only walks newer content. If the max date
+        (``from_date``) is set and now precedes the min date, it is bumped to
+        tomorrow so the window stays open. Only applies to chats in the default
+        "only new messages" (resume) mode.
+
+        Returns:
+            ``(outcome, new_min)`` — outcome is one of ``"advanced"``,
+            ``"noop"`` (already at that date), ``"blocked_incomplete"``,
+            ``"wrong_mode"``, ``"no_chat"``, or ``"bad_date"``; ``new_min`` is
+            the computed min date string for advanced/noop, else ``None``.
+        """
+        from datetime import datetime, timedelta
+
+        ident = (chat_identifier or "").strip()
+        target = self._find_chat(ident)
+        if target is None:
+            return ("no_chat", None)
+        if target.get("overwrite") or target.get("repair"):
+            return ("wrong_mode", None)
+        if target.get("incomplete"):
+            # A previous run for this chat was stopped or had failures, so
+            # older media gaps exist that "only new messages" will never
+            # retry. Advancing would falsely certify that range as complete —
+            # a clean completed run or a repair (retrieve missing) clears the
+            # flag.
+            logging.info(
+                "Only-new-messages: NOT advancing '%s' — the chat has "
+                "incomplete earlier content (a clean completed run or "
+                "'Retrieve missing' re-enables date advancement)",
+                ident,
+            )
+            return ("blocked_incomplete", None)
+        try:
+            newest = datetime.fromisoformat(
+                str(newest_date).replace("Z", "+00:00")
+            ).date()
+        except (TypeError, ValueError):
+            return ("bad_date", None)
+
+        new_until = (newest - timedelta(days=1)).strftime("%Y-%m-%d")
+        if (target.get("until") or "") == new_until:
+            return ("noop", new_until)  # already advanced; nothing to persist
+        target["until"] = new_until
+        from_date = (target.get("from_date") or "").strip()
+        if from_date and from_date < new_until:
+            # ISO dates compare lexicographically; max now precedes min, which
+            # would be an empty window — reopen it at tomorrow.
+            target["from_date"] = (datetime.now().date() + timedelta(days=1)).strftime(
+                "%Y-%m-%d"
+            )
+
+        # Refresh the form BEFORE saving: _save_settings syncs the form
+        # widgets back over the selected chat's dict, so if the advanced chat
+        # is the selected one, saving first would overwrite the new min date
+        # with the stale value still shown in the form — the advance would be
+        # logged but silently reverted on disk.
+        if self._chats[self._current_index] is target:
+            self._loading_form = True
+            try:
+                self._chat_to_form(target)
+            finally:
+                self._loading_form = False
+            self._update_command_preview()
+        self._save_settings()
+        logging.info(
+            "Only-new-messages: advanced '%s' min date to %s", ident, new_until
+        )
+        return ("advanced", new_until)
+
+    def mark_chat_completeness(self, chat_identifier: str, incomplete: bool) -> bool:
+        """Record whether a chat's history has known media gaps.
+
+        Set by the main window after each job: a stopped or partially-failed
+        run leaves gaps that block the only-new-messages min-date advance;
+        any clean, fully-attempted media run (plain resume included) clears
+        it. Returns True when the flag actually changed.
+        """
+        target = self._find_chat(chat_identifier)
+        if target is None:
+            return False
+        if bool(target.get("incomplete")) == incomplete:
+            return False
+        target["incomplete"] = incomplete
+        self._save_settings()
+        logging.info(
+            "Chat '%s' marked %s",
+            (chat_identifier or "").strip(),
+            (
+                "incomplete (min-date advance paused until a clean completed run)"
+                if incomplete
+                else "complete (min-date advance re-enabled)"
+            ),
+        )
+        if self._chats and self._chats[self._current_index] is target:
+            self._update_incomplete_label(target)
+        return True
 
     def _load_settings(self):
         """Load settings from config."""
@@ -564,74 +1611,8 @@ class DownloadTab(QWidget):
             config = ConfigManager()
             config.load()
 
-            # Get download settings with defaults
-            settings = config.get("form_settings", {})
-
-            # Update UI elements with loaded settings
-            if "output" in settings and settings["output"]:
-                self.output_edit.setText(settings["output"])
-
-            if "limit" in settings and settings["limit"] is not None:
-                self.limit_spin.setValue(settings["limit"])
-
-            if "from_date" in settings and settings["from_date"]:
-                try:
-                    date = QDate.fromString(settings["from_date"], "yyyy-MM-dd")
-                    if date.isValid():
-                        self.from_edit.setDate(date)
-                except Exception as e:
-                    logging.warning(f"Failed to parse from date: {e}")
-
-            if "last_days" in settings and settings["last_days"] is not None:
-                self.last_days_spin.setValue(int(settings["last_days"]))
-
-            if "until" in settings and settings["until"]:
-                try:
-                    date = QDate.fromString(settings["until"], "yyyy-MM-dd")
-                    if date.isValid():
-                        self.until_edit.setDate(date)
-                except Exception as e:
-                    logging.warning(f"Failed to parse until date: {e}")
-
-            if "chat" in settings:
-                self.chat_edit.setText(settings["chat"])
-
-            if "subchat" in settings:
-                self.subchat_edit.setText(settings["subchat"])
-
-            if "debug" in settings:
-                self.debug_chk.setChecked(settings["debug"])
-
-            if "overwrite" in settings:
-                self.overwrite_chk.setChecked(settings["overwrite"])
-
-            if "media" in settings:
-                self.media_chk.setChecked(settings["media"])
-
-            if "html" in settings:
-                self.html_chk.setChecked(settings["html"])
-
-            if "pdf" in settings:
-                self.pdf_chk.setChecked(settings["pdf"])
-
-            if "comments" in settings:
-                self.comments_chk.setChecked(bool(settings["comments"]))
-
-            if "comments_limit" in settings:
-                self._set_comments_limit(settings["comments_limit"])
-
-            sort_order = settings.get("sort", "asc")
-            index = 0 if sort_order == "asc" else 1
-            self.sort_combo.setCurrentIndex(index)
-
-            split_by = settings.get("split") or None
-            split_index = (
-                self.split_combo.findData(split_by)
-                if split_by is not None
-                else self.split_combo.findData(None)
-            )
-            if split_index >= 0:
-                self.split_combo.setCurrentIndex(split_index)
+            settings = config.get("form_settings", {}) or {}
+            self.load_settings(settings)
 
         except Exception as e:
             logging.error(f"Error loading settings: {e}", exc_info=True)
@@ -646,38 +1627,8 @@ class DownloadTab(QWidget):
             config.load()
 
             # Get current settings
-            settings = config.get("form_settings", {})
-
-            # Update settings with current UI values
-            settings.update(
-                {
-                    "chat": self.chat_edit.text().strip(),
-                    "output": self.output_edit.text().strip(),
-                    "limit": self.limit_spin.value(),
-                    "from_date": (
-                        self.from_edit.date().toString("yyyy-MM-dd")
-                        if self._is_date_set(self.from_edit)
-                        else ""
-                    ),
-                    "last_days": self.last_days_spin.value(),
-                    "until": (
-                        self.until_edit.date().toString("yyyy-MM-dd")
-                        if self._is_date_set(self.until_edit)
-                        else ""
-                    ),
-                    "subchat": self.subchat_edit.text().strip(),
-                    "user": self.user_edit.text().strip(),
-                    "debug": self.debug_chk.isChecked(),
-                    "overwrite": self.overwrite_chk.isChecked(),
-                    "media": self.media_chk.isChecked(),
-                    "html": self.html_chk.isChecked(),
-                    "pdf": self.pdf_chk.isChecked(),
-                    "comments": self.comments_chk.isChecked(),
-                    "comments_limit": self.comments_limit_combo.currentData(),
-                    "sort": self.sort_combo.currentData() or "asc",
-                    "split": self.split_combo.currentData() or "",
-                }
-            )
+            settings = config.get("form_settings", {}) or {}
+            self.save_settings(settings)
 
             # Save settings to config
             config.set("form_settings", settings)
@@ -685,6 +1636,31 @@ class DownloadTab(QWidget):
 
         except Exception as e:
             logging.error(f"Error saving settings: {e}", exc_info=True)
+
+    def save_settings(self, settings: Dict[str, Any]):
+        """Save tab settings to a dictionary.
+
+        Args:
+            settings: Dictionary to save settings to
+        """
+        self._form_to_chat(self._chats[self._current_index])
+        settings["chats"] = [dict(cfg) for cfg in self._chats]
+        settings["current_chat"] = self._current_index
+        settings["config_expanded"] = self.is_config_expanded()
+
+    def load_settings(self, settings: Dict[str, Any]):
+        """Load tab settings from a dictionary.
+
+        Args:
+            settings: Dictionary containing settings
+        """
+        chats = settings.get("chats")
+        if isinstance(chats, list) and chats:
+            self._set_chats(chats, settings.get("current_chat", 0))
+        else:
+            # Migrate from the pre-list single-chat settings layout.
+            self._set_chats(self._migrate_legacy_settings(settings))
+        self.set_config_expanded(bool(settings.get("config_expanded", True)))
 
     def toggle_settings_visibility(self, index: QModelIndex):
         """Toggle the settings visibility and update arrow indicator."""
@@ -698,10 +1674,29 @@ class DownloadTab(QWidget):
             # Update arrow indicator
             if is_visible:
                 # Collapsing - show right arrow
-                self.settings_item.setText("Settings ▶")
+                self.settings_item.setText("Settings for this chat ▶")
             else:
                 # Expanding - show down arrow
-                self.settings_item.setText("Settings ▼")
+                self.settings_item.setText("Settings for this chat ▼")
+
+    def _set_download_mode(self, cfg) -> None:
+        """Select the download-mode combo from a chat config (or a bool).
+
+        Accepts a config dict (repair/overwrite keys) or, for backward
+        compatibility, a plain ``overwrite`` bool.
+        """
+        if isinstance(cfg, dict):
+            if cfg.get("repair"):
+                mode = "repair"
+            elif cfg.get("overwrite"):
+                mode = "overwrite"
+            else:
+                mode = "resume"
+        else:
+            mode = "overwrite" if cfg else "resume"
+        index = self.mode_combo.findData(mode)
+        if index >= 0:
+            self.mode_combo.setCurrentIndex(index)
 
     def _set_comments_limit(self, value):
         """Select the comments-limit combo entry matching ``value``.
@@ -719,99 +1714,93 @@ class DownloadTab(QWidget):
         if index >= 0:
             self.comments_limit_combo.setCurrentIndex(index)
 
-    def _browse_output(self):
-        """Open a file dialog to select the output file."""
-        default_dir = get_downloads_dir()
-        file_path, _ = QFileDialog.getSaveFileName(
+    def _browse_chat_output(self):
+        """Open a directory dialog to select the chat's download folder."""
+        directory = QFileDialog.getExistingDirectory(
             self,
-            "Save Output As",
-            str(default_dir / "output.txt"),
-            "Text Files (*.txt);;All Files (*)",
+            "Select Download Folder",
+            self.chat_output_edit.text().strip() or str(get_downloads_dir()),
         )
+        if directory:
+            self.chat_output_edit.setText(directory)
 
-        if file_path:
-            self.output_edit.setText(file_path)
+    # ------------------------------------------------------------------
+    # Command building
+    # ------------------------------------------------------------------
+
+    def _build_cmd_args_for(self, cfg: Dict[str, Any]) -> List[str]:
+        """Build the CLI argument list for one chat config (shared mapping)."""
+        return chat_config_to_cli_args(cfg)
+
+    def _build_jobs(self) -> List[Dict[str, Any]]:
+        """One download job per enabled chat with a non-empty identifier."""
+        jobs = []
+        for cfg in self._chats:
+            if not cfg.get("enabled", True):
+                continue
+            chat = (cfg.get("chat") or "").strip()
+            if not chat:
+                continue
+            jobs.append(
+                {
+                    "args": self._build_cmd_args_for(cfg),
+                    "output": (cfg.get("output_dir") or "").strip(),
+                    "chat": chat,
+                }
+            )
+        return jobs
 
     def start_download(self):
         """Start the download process."""
-        # Save settings first
+        self._start_run(verify=False)
+
+    def start_verify(self):
+        """Audit the enabled chats against Telegram (--verify, no download)."""
+        self._start_run(verify=True)
+
+    def _start_run(self, verify: bool):
+        """Build the per-chat jobs and kick off the run.
+
+        Args:
+            verify: When True, each job gets ``--verify`` appended so the CLI
+                audits completeness instead of downloading.
+        """
+        # Persist the current form into the selected chat + config file.
         self._save_settings()
 
-        # Validate input
-        chat = self.chat_edit.text().strip()
-        if not chat:
-            QMessageBox.warning(
-                self, "Error", "Please enter a chat ID, username, or link."
-            )
-            return
+        # A manually edited command overrides the form entirely: each
+        # non-empty line runs as its own job.
+        if self.command_preview.is_user_modified():
+            commands = self.command_preview.current_commands()
+            if not commands:
+                QMessageBox.warning(
+                    self, "Error", "The edited command could not be parsed."
+                )
+                return
+            jobs = [
+                {"args": args, "output": "", "chat": args[0] if args else ""}
+                for args in commands
+            ]
+        else:
+            jobs = self._build_jobs()
+            if not jobs:
+                QMessageBox.warning(
+                    self,
+                    "Error",
+                    "Add at least one enabled chat with an ID, username, or link.",
+                )
+                return
 
-        # Build command arguments - chat is a positional argument, not a flag
-        cmd_args = [chat]
-
-        # Get or generate output path
-        output_path = self.output_edit.text().strip()
-        if output_path:
-            cmd_args.extend(["--output", output_path])
-
-        # Add optional arguments
-        limit = self.limit_spin.value()
-        if limit > 0:
-            cmd_args.extend(["--limit", str(limit)])
-
-        if self._is_date_set(self.from_edit):
-            from_date = self.from_edit.date().toString("yyyy-MM-dd")
-            cmd_args.extend(["--max-date", from_date])
-
-        last_days = self.last_days_spin.value()
-        if last_days > 0:
-            cmd_args.extend(["--last-days", str(last_days)])
-
-        if self._is_date_set(self.until_edit):
-            until_date = self.until_edit.date().toString("yyyy-MM-dd")
-            cmd_args.extend(["--min-date", until_date])
-
-        subchat = self.subchat_edit.text().strip()
-        if subchat:
-            cmd_args.extend(["--subchat", subchat])
-
-        user = self.user_edit.text().strip()
-        if user:
-            cmd_args.extend(["--user", user])
-
-        sort_order = self.sort_combo.currentData()
-        if sort_order:
-            cmd_args.extend(["--sort", sort_order])
-
-        split_by = self.split_combo.currentData()
-        if split_by:
-            cmd_args.extend(["--split", split_by])
-
-        if self.debug_chk.isChecked():
-            cmd_args.append("--debug")
-
-        if self.overwrite_chk.isChecked():
-            cmd_args.append("--overwrite")
-
-        if self.media_chk.isChecked():
-            cmd_args.append("--media")
-
-        if self.html_chk.isChecked():
-            cmd_args.append("--html")
-
-        if self.pdf_chk.isChecked():
-            cmd_args.append("--pdf")
-
-        if self.comments_chk.isChecked():
-            cmd_args.append("--comments")
-            limit = self.comments_limit_combo.currentData()
-            if limit is not None:
-                cmd_args.extend(["--comments-limit", str(limit)])
+        if verify:
+            for job in jobs:
+                if "--verify" not in job["args"]:
+                    job["args"] = job["args"] + ["--verify"]
 
         # Update UI for download start
         self._set_download_in_progress(True)
 
-        # Emit signal with command arguments and output directory
-        self.download_started.emit(cmd_args, output_path)
+        # Emit signal with the job list (one entry per enabled chat)
+        self.download_started.emit(jobs)
 
     def stop_download(self):
         """Stop the download process."""
@@ -850,176 +1839,27 @@ class DownloadTab(QWidget):
                 "The download failed. Please check the log for details.",
             )
 
-    def update_progress(self, current: int, total: int):
-        """Update the progress bar with download progress.
-
-        Args:
-            current: Current progress value
-            total: Total value for completion
-        """
-        if not self.progress.isVisible():
-            self.progress.setVisible(True)
-
-        if total > 0:
-            self.progress.setMaximum(total)
-            self.progress.setValue(current)
-            self.progress.setFormat(
-                f"Downloading... {current}/{total} ({current/total*100:.1f}%)"
-            )
-        else:
-            # Indeterminate mode
-            self.progress.setMaximum(0)
-            self.progress.setFormat("Downloading...")
-
     def _set_download_in_progress(self, in_progress: bool):
-        """Update UI elements based on download state.
-
-        Args:
-            in_progress: Whether a download is in progress
-        """
+        """Update UI elements based on download state (status → header)."""
         self.start_btn.setEnabled(not in_progress)
+        self.verify_btn.setEnabled(not in_progress)
         self.stop_btn.setEnabled(in_progress)
 
         if in_progress:
-            self.progress.setVisible(True)
-            self.progress.setMaximum(0)  # Indeterminate mode
-            self.progress.setFormat("Downloading...")
-            self._start_loading_animation()
+            # Collapse the configuration form so more room is free while a
+            # download runs (the user can re-expand).
+            self.set_config_expanded(False)
+            self.status_header.show_busy("Starting…")
         else:
-            self.progress.setMaximum(100)
-            self.progress.setValue(100)
-            self.progress.setFormat("Completed")
-            self._stop_loading_animation()
+            self.status_header.set_complete()
+            QTimer.singleShot(2000, self.status_header.set_idle)
 
-            # Reset to idle state after a short delay
-            QTimer.singleShot(2000, self._reset_progress_to_idle)
+    # Thin delegates so main-window handlers can drive the shared header.
+    def set_stage(self, text: str):
+        self.status_header.set_stage(text)
 
-    def update_progress(self, current: int, total: int):
-        """Update the progress bar with current and total values.
+    def show_busy_progress(self):
+        self.status_header.show_busy()
 
-        Args:
-            current: Current progress value
-            total: Total value for completion
-        """
-        if total > 0:
-            # Switch to determinate mode if not already
-            if self.progress.maximum() != total:
-                self.progress.setMaximum(total)
-                self._stop_progress_animation()
-
-            self.progress.setValue(current)
-            percent = (current / total) * 100
-            self.progress.setFormat(f"Downloading... {percent:.1f}%")
-        else:
-            # Fall back to indeterminate mode if we don't have a total
-            self.progress.setMaximum(0)
-            self.progress.setFormat("Downloading...")
-            self._start_progress_animation()
-
-    def _start_progress_animation(self):
-        """Start the progress bar animation for indeterminate mode."""
-        if self.progress.maximum() == 0:  # Only for indeterminate mode
-            self.progress_animation.start()
-
-    def _stop_progress_animation(self):
-        """Stop the progress bar animation."""
-        if self.progress_animation.state() == QPropertyAnimation.Running:
-            self.progress_animation.stop()
-
-    def _reset_progress_to_idle(self):
-        """Reset progress bar to idle state."""
-        self.progress.setValue(0)
-        self.progress.setFormat("Idle")
-        self.progress.setVisible(False)
-        self._reset_progress_style()
-
-    def _reset_progress_style(self):
-        """Reset progress bar style to default (shared green styling)."""
-        from ..utils.styles import style_progress_bar
-
-        style_progress_bar(self.progress)
-
-    def _start_loading_animation(self):
-        """Show the loading indicator."""
-        self.loading_label.setText("…")
-        self.loading_label.show()
-
-    def _stop_loading_animation(self):
-        """Hide the loading indicator."""
-        self.loading_label.hide()
-        self.loading_label.setText("")
-
-    def save_settings(self, settings: Dict[str, Any]):
-        """Save tab settings to a dictionary.
-
-        Args:
-            settings: Dictionary to save settings to
-        """
-        settings["chat"] = self.chat_edit.text()
-        settings["output"] = self.output_edit.text()
-        settings["limit"] = self.limit_spin.value()
-        settings["from_date"] = (
-            self.from_edit.date().toString("yyyy-MM-dd")
-            if self._is_date_set(self.from_edit)
-            else ""
-        )
-        settings["last_days"] = self.last_days_spin.value()
-        settings["until"] = (
-            self.until_edit.date().toString("yyyy-MM-dd")
-            if self._is_date_set(self.until_edit)
-            else ""
-        )
-        settings["subchat"] = self.subchat_edit.text()
-        settings["user"] = self.user_edit.text()
-        settings["debug"] = self.debug_chk.isChecked()
-        settings["overwrite"] = self.overwrite_chk.isChecked()
-        settings["media"] = self.media_chk.isChecked()
-        settings["html"] = self.html_chk.isChecked()
-        settings["pdf"] = self.pdf_chk.isChecked()
-        settings["comments"] = self.comments_chk.isChecked()
-        settings["comments_limit"] = self.comments_limit_combo.currentData()
-        settings["sort"] = self.sort_combo.currentData() or "asc"
-        settings["split"] = self.split_combo.currentData() or ""
-
-    def load_settings(self, settings: Dict[str, Any]):
-        """Load tab settings from a dictionary.
-
-        Args:
-            settings: Dictionary containing settings
-        """
-        self.chat_edit.setText(settings.get("chat", ""))
-        self.output_edit.setText(settings.get("output", ""))
-        self.limit_spin.setValue(int(settings.get("limit", 0)))
-
-        from_date = settings.get("from_date", "")
-        if from_date:
-            self.from_edit.setDate(QDate.fromString(from_date, "yyyy-MM-dd"))
-
-        self.last_days_spin.setValue(int(settings.get("last_days", 0)))
-
-        until_date = settings.get("until", "")
-        if until_date:
-            self.until_edit.setDate(QDate.fromString(until_date, "yyyy-MM-dd"))
-
-        self.subchat_edit.setText(settings.get("subchat", ""))
-        self.user_edit.setText(settings.get("user", ""))
-        self.debug_chk.setChecked(bool(settings.get("debug", False)))
-        self.overwrite_chk.setChecked(bool(settings.get("overwrite", False)))
-        self.media_chk.setChecked(bool(settings.get("media", False)))
-        self.html_chk.setChecked(bool(settings.get("html", False)))
-        self.pdf_chk.setChecked(bool(settings.get("pdf", False)))
-        self.comments_chk.setChecked(bool(settings.get("comments", False)))
-        self._set_comments_limit(settings.get("comments_limit"))
-
-        sort_order = settings.get("sort", "asc")
-        index = 0 if sort_order == "asc" else 1
-        self.sort_combo.setCurrentIndex(index)
-
-        split_by = settings.get("split") or None
-        split_index = (
-            self.split_combo.findData(split_by)
-            if split_by is not None
-            else self.split_combo.findData(None)
-        )
-        if split_index >= 0:
-            self.split_combo.setCurrentIndex(split_index)
+    def update_progress(self, current: int, total: int, label: str = "Downloading"):
+        self.status_header.update_progress(current, total, label)

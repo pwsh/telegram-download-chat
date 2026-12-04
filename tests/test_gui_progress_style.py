@@ -57,17 +57,12 @@ def test_style_progress_bar_applies_sheet(qapp):
     assert PROGRESS_GREEN in bar.styleSheet()
 
 
-def test_download_tab_progress_styled_green(qapp):
-    from telegram_download_chat.gui.tabs.download_tab import DownloadTab
+def test_status_header_progress_styled_green(qapp):
     from telegram_download_chat.gui.utils.styles import PROGRESS_GREEN
+    from telegram_download_chat.gui.widgets.status_header import StatusHeader
 
-    with patch.object(DownloadTab, "_load_settings", lambda self: None):
-        tab = DownloadTab()
-
-    assert PROGRESS_GREEN in tab.progress.styleSheet()
-    # Resetting the style keeps it green, not red.
-    tab._reset_progress_style()
-    assert PROGRESS_GREEN in tab.progress.styleSheet()
+    header = StatusHeader()
+    assert PROGRESS_GREEN in header.progress.styleSheet()
 
 
 def test_convert_tab_progress_styled_green(qapp):

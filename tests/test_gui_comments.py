@@ -38,7 +38,7 @@ def _make_tab():
     # Avoid touching the real config during construction.
     with patch.object(DownloadTab, "_load_settings", lambda self: None):
         tab = DownloadTab()
-    tab.chat_edit.setText("@somechannel")
+    tab.chat_id_edit.setText("@somechannel")
     return tab
 
 
@@ -47,10 +47,11 @@ def _collect_cmd(tab):
     from unittest.mock import patch
 
     captured = {}
-    tab.download_started.connect(lambda args, out: captured.setdefault("args", args))
+    tab.download_started.connect(lambda jobs: captured.setdefault("jobs", jobs))
     with patch.object(tab, "_save_settings", lambda: None):
         tab.start_download()
-    return captured.get("args", [])
+    jobs = captured.get("jobs", [])
+    return jobs[0]["args"] if jobs else []
 
 
 # ---------------------------------------------------------------------------
@@ -108,8 +109,9 @@ def test_settings_round_trip(qapp):
 
     settings = {}
     tab.save_settings(settings)
-    assert settings["comments"] is True
-    assert settings["comments_limit"] == 100
+    # Settings are stored per chat config.
+    assert settings["chats"][0]["comments"] is True
+    assert settings["chats"][0]["comments_limit"] == 100
 
     other = _make_tab()
     other.load_settings(settings)

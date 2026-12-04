@@ -7,17 +7,22 @@ import json
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 from telethon.tl.types import Channel, Chat, User
 
+from telegram_download_chat import __version__
 from telegram_download_chat.core import TelegramChatDownloader
+from telegram_download_chat.core.atomic import write_json_atomic
 from telegram_download_chat.core.citations import fetch_cited_messages
 from telegram_download_chat.core.comments import (
     coerce_datetime,
     download_post_comments,
     get_linked_discussion,
 )
+from telegram_download_chat.core.hashes import UnavailableManifest
+from telegram_download_chat.core.media import MediaStats
+from telegram_download_chat.core.progress import emit_progress
 from telegram_download_chat.core.topics import (
     GENERAL_KEY,
     fetch_forum_topics,
@@ -220,6 +225,236 @@ def filter_messages_by_keywords(messages: List[Any], keywords: List[str]) -> Lis
         if any(kw in text for kw in kw_lower):
             filtered.append(msg)
     return filtered
+
+
+async def _fetch_messages_by_ids(
+    client: Any, entity: Any, ids: Sequence[int]
+) -> List[Any]:
+    """Live messages for ``ids`` (deleted ones are left out)."""
+    fetched: List[Any] = []
+    for i in range(0, len(ids), 100):
+        msgs = await client.get_messages(entity, ids=list(ids[i : i + 100]))
+        if msgs is None:
+            continue
+        if not isinstance(msgs, (list, tuple)):
+            msgs = [msgs]
+        fetched.extend(m for m in msgs if m is not None)
+    return fetched
+
+
+async def retry_pending_media(
+    downloader: Any,
+    chat_identifier: Any,
+    existing: List[Any],
+    fresh: List[Any],
+    output_path: Path,
+) -> tuple[int, int]:
+    """Download files that earlier runs failed on or never got to.
+
+    Resume only walks messages newer than the last saved one, so these are
+    fetched again by id to get live, downloadable media. Recovered files are
+    linked into the matching ``existing``/``fresh`` records in place.
+
+    Returns ``(attempted, recovered)`` and leaves the number of files still
+    queued in ``downloader._outstanding_media``.
+    """
+    attachments_dir = output_path.parent / "attachments"
+    manifest = UnavailableManifest(attachments_dir)
+    posts = {
+        m["id"]: m
+        for m in [*existing, *fresh]
+        if isinstance(m, dict)
+        and isinstance(m.get("id"), int)
+        and m.get("comment_of") is None
+    }
+    # Messages resumed from a partial file are plain dicts: their media cannot
+    # be downloaded directly. Their real paths are only known once fetched.
+    for m in fresh:
+        if isinstance(m, dict) and m.get("media") and not m.get("attachment_path"):
+            manifest.mark_pending(f"partial/{m.get('id')}", m.get("id"))
+    manifest.save()
+
+    due, deferred = manifest.retryable(posts)
+    downloader._outstanding_media = deferred + len(due)
+    if not due:
+        return 0, 0
+
+    ids = sorted(set(due.values()))
+    downloader.logger.info("Retrying %d file(s) missed by earlier runs", len(ids))
+    try:
+        entity = await downloader.get_entity(chat_identifier)
+        if entity is None:
+            raise ValueError("chat could not be resolved")
+        live = {
+            m.id: m
+            for m in await _fetch_messages_by_ids(downloader.client, entity, ids)
+        }
+    except Exception as e:
+        downloader.logger.warning("Could not fetch them, will try again: %s", e)
+        return 0, 0
+
+    exclusion = downloader.media_filter()
+    for key, mid in due.items():
+        msg = live.get(mid)
+        if msg is None:
+            manifest.record(key, mid, "message deleted on Telegram", permanent=True)
+        elif exclusion(msg) or key != (
+            downloader.get_predicted_attachment_path(
+                msg.media, str(mid), attachments_dir
+            )
+        ):
+            # No longer wanted, or saved under another name now.
+            manifest.clear(key)
+    manifest.save()
+
+    messages = list(live.values())
+    downloader.register_pending_media(messages, attachments_dir)
+    # The process may have died mid-transfer: check files already on disk.
+    downloader._revalidate_cached = True
+    downloader._outstanding_media = deferred
+    try:
+        results = await downloader.download_all_media(messages, attachments_dir)
+    finally:
+        downloader._revalidate_cached = False
+    for mid, rel in results.items():
+        if int(mid) in posts:
+            posts[int(mid)]["attachment_path"] = rel
+    remaining, deferred = UnavailableManifest(attachments_dir).retryable(posts)
+    downloader._outstanding_media = len(remaining) + deferred
+    return len(messages), len(results)
+
+
+async def download_media_by_ids(
+    downloader: Any, args: Any, downloads_dir: Path
+) -> Dict[str, Any]:
+    """Targeted media fetch for --media-ids: no message-history walk.
+
+    Fetches only the selected messages by id (batched get_messages calls),
+    downloads their media, and updates ``attachment_path`` in the existing
+    ``messages.json``. Selected files already on disk are validated (size +
+    recorded hash) and re-downloaded only when invalid.
+    """
+    entity = await downloader.get_entity(args.chat)
+    if entity is None:
+        return {"chat_id": args.chat, "error": "failed to resolve chat"}
+    safe_chat_name = await downloader.get_entity_name(args.chat)
+    if not safe_chat_name:
+        return {"chat_id": args.chat, "error": "failed to resolve chat name"}
+
+    if args.output:
+        output_path = Path(args.output).resolve()
+        if not output_path.suffix:
+            output_path = output_path.with_suffix(".json")
+    else:
+        output_path = downloads_dir / safe_chat_name / "messages.json"
+    attachments_dir = downloader.get_attachments_dir(output_path)
+
+    raw_ids = downloader._resolve_media_only_ids() or set()
+    ids = sorted({int(t) for t in raw_ids if str(t).isdigit()})
+    if not ids:
+        return {"chat_id": args.chat, "error": "no valid message ids in --media-ids"}
+
+    downloader.logger.info(
+        "Selected download: fetching %d message(s) by id (no history walk)…",
+        len(ids),
+    )
+    fetched = await _fetch_messages_by_ids(downloader.client, entity, ids)
+    missing_on_server = len(ids) - len(fetched)
+    if missing_on_server:
+        downloader.logger.warning(
+            "%d selected message(s) no longer exist on the server",
+            missing_on_server,
+        )
+
+    # Keep a fresh entity for expired-file-reference refetches, and validate
+    # already-present files instead of blindly trusting or re-downloading.
+    downloader._current_entity = entity
+    downloader._repair_mode = True
+    results = await downloader.download_all_media(fetched, attachments_dir)
+
+    updated = _update_attachment_paths(output_path, results)
+    if updated:
+        downloader.logger.info(
+            "Updated attachment paths for %d message(s) in %s",
+            updated,
+            output_path.name,
+        )
+
+    return {
+        "chat_id": args.chat,
+        "chat_title": safe_chat_name,
+        "selected": len(ids),
+        "found": len(fetched),
+        "files": len(results),
+    }
+
+
+def _update_attachment_paths(output_path: Path, results: Dict[str, str]) -> int:
+    """Write freshly-downloaded attachment paths into messages.json.
+
+    Returns how many entries were updated. Missing/unreadable JSON is a
+    no-op — the files are still on disk.
+    """
+    if not results or not output_path.exists():
+        return 0
+    try:
+        with open(output_path, "r", encoding="utf-8") as f:
+            messages = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(messages, list):
+        return 0
+    updated = 0
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("comment_of") is not None:
+            continue
+        rel = results.get(str(msg.get("id")))
+        if rel and msg.get("attachment_path") != rel:
+            msg["attachment_path"] = rel
+            updated += 1
+    if updated:
+        try:
+            write_json_atomic(output_path, messages, indent=2)
+        except OSError:
+            return 0
+    return updated
+
+
+def _message_sender_id(msg: Any) -> str:
+    """The sender id of a message (dict or Telethon object) as a string."""
+    if isinstance(msg, dict):
+        sender = msg.get("from_id") or msg.get("sender_id")
+    else:
+        sender = getattr(msg, "from_id", None) or getattr(msg, "sender_id", None)
+    if isinstance(sender, dict):
+        sender = (
+            sender.get("user_id") or sender.get("channel_id") or sender.get("chat_id")
+        )
+    elif sender is not None and not isinstance(sender, (int, str)):
+        sender = (
+            getattr(sender, "user_id", None)
+            or getattr(sender, "channel_id", None)
+            or getattr(sender, "chat_id", None)
+        )
+    return str(sender) if sender is not None else ""
+
+
+def filter_out_excluded_users(messages: List[Any], exclude_users: str) -> List[Any]:
+    """Drop messages whose sender is in the comma-separated exclude list.
+
+    Tokens accept plain ids ("12345"), the "user12345" form, and a leading
+    "@" (stripped). Matching is by sender id.
+    """
+    tokens = set()
+    for token in (exclude_users or "").split(","):
+        token = token.strip().lstrip("@")
+        if token.startswith("user"):
+            token = token[4:]
+        if token:
+            tokens.add(token)
+    if not tokens:
+        return messages
+    return [m for m in messages if _message_sender_id(m) not in tokens]
 
 
 def analyze_keywords(
@@ -444,6 +679,7 @@ async def fetch_outside_window_citations(
     downloader: TelegramChatDownloader,
     chat_identifier: Any,
     messages: List[Any],
+    known_missing: Optional[Set[int]] = None,
 ) -> List[Any]:
     """Fetch messages cited by replies that fall outside the date window.
 
@@ -452,7 +688,51 @@ async def fetch_outside_window_citations(
     referenced message is missing (e.g. a full, unwindowed download).
     """
     entity = await downloader.get_entity(chat_identifier)
-    return await fetch_cited_messages(downloader, entity, messages)
+    return await fetch_cited_messages(
+        downloader, entity, messages, known_missing=known_missing
+    )
+
+
+def _run_state_path(output_path: Path) -> Path:
+    return output_path.with_name(f".{output_path.stem}.state")
+
+
+def _load_run_state(output_path: Path) -> Dict[str, Any]:
+    """What the previous run of this chat left behind ({} when unknown)."""
+    try:
+        state = json.loads(_run_state_path(output_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _export_fingerprint(args: CLIOptions, output_path: Path) -> Optional[List[Any]]:
+    """Identifies the current exports; None when any of them is missing.
+
+    Covers the options that shape them and the JSON they were made from, so a
+    changed setting, an edited file or an interrupted save is noticed.
+    """
+    suffixes = [".txt"]
+    suffixes += [".html"] if args.export_html else []
+    suffixes += [".pdf"] if args.export_pdf else []
+    if not all(output_path.with_suffix(s).exists() for s in suffixes):
+        return None
+    try:
+        stat = output_path.stat()
+    except OSError:
+        return None
+    return [
+        __version__,
+        stat.st_mtime_ns,
+        stat.st_size,
+        args.sort,
+        args.media,
+        args.export_html,
+        args.export_pdf,
+        args.media_placeholders,
+        args.html_media_links,
+        args.reactions,
+    ]
 
 
 async def process_chat_download(
@@ -468,6 +748,21 @@ async def process_chat_download(
             f"Failed to get entity name for chat: {chat_identifier}"
         )
         return {"chat_id": chat_identifier, "error": "failed to resolve chat"}
+
+    # Announce the resolved channel/group name so the GUI can label the status
+    # header and the Files panel with something friendlier than the raw id.
+    try:
+        display_name = await downloader.get_entity_full_name(chat_identifier)
+    except Exception:  # pragma: no cover - best-effort display only
+        display_name = safe_chat_name
+    emit_progress(
+        {
+            "type": "chat_info",
+            "chat": str(chat_identifier),
+            "name": display_name or safe_chat_name,
+        },
+        sink=getattr(downloader, "_progress_sink", None),
+    )
 
     if args.output:
         output_path_user = Path(args.output).resolve()
@@ -486,6 +781,9 @@ async def process_chat_download(
     since_id = args.since_id
     existing_messages: List[Any] = []
     output_path = Path(output_file)
+    refetch_all = args.overwrite or getattr(args, "repair", False)
+    run_state = {} if refetch_all else _load_run_state(output_path)
+    known_missing = set(run_state.get("missing_citations") or [])
     if not args.overwrite and since_id is None and output_path.exists():
         try:
             with open(output_path, "r", encoding="utf-8") as f:
@@ -506,11 +804,27 @@ async def process_chat_download(
                         and not m.get("cited_outside_window")
                     ]
                     if ids:
-                        since_id = max(ids)
-                        downloader.logger.info(
-                            f"Resuming: found {len(existing_messages)} existing messages "
-                            f"(newest ID {since_id})"
-                        )
+                        if getattr(args, "repair", False):
+                            # Repair re-validates every file and re-downloads
+                            # the missing/corrupt ones. Media can only be
+                            # downloaded from a *live* message object fetched
+                            # from the server — the serialized media in a
+                            # resumed messages.json dict is not downloadable.
+                            # So do NOT set the resume cursor: re-walk the full
+                            # history to obtain fresh media objects for every
+                            # message, then re-download whatever is missing.
+                            downloader.logger.info(
+                                "Repair: found %d existing messages; re-walking "
+                                "the full history to re-fetch missing or invalid "
+                                "media",
+                                len(existing_messages),
+                            )
+                        else:
+                            since_id = max(ids)
+                            downloader.logger.info(
+                                f"Resuming: found {len(existing_messages)} "
+                                f"existing messages (newest ID {since_id})"
+                            )
         except Exception as e:  # pragma: no cover - just logging
             downloader.logger.warning(f"Failed to read existing file: {e}")
 
@@ -522,6 +836,22 @@ async def process_chat_download(
     if args.overwrite:
         part_path = downloader.get_temp_file_path(output_path)
         if part_path.exists():
+            part_path.unlink()
+    elif getattr(args, "repair", False):
+        # Repair re-walks the full history live, but a leftover partial file
+        # from an interrupted run would resume the walk from its *oldest*
+        # saved message id ("Resuming download from message ID 1...") —
+        # fetching nothing and leaving only cached JSON dicts whose media
+        # cannot be downloaded, so the audit reported COMPLETE after checking
+        # zero files. Everything is re-fetched fresh, so drop the stale
+        # partial the same way overwrite does.
+        part_path = downloader.get_temp_file_path(output_path)
+        if part_path.exists():
+            downloader.logger.info(
+                "Repair: removing stale partial file so the full history is "
+                "re-walked (%s)",
+                part_path.name,
+            )
             part_path.unlink()
 
     download_kwargs = {
@@ -569,8 +899,43 @@ async def process_chat_download(
     messages = await downloader.download_chat(**download_kwargs)
     downloader.logger.debug(f"Downloaded {len(messages)} messages")
 
+    downloader._outstanding_media = 0
+    retried = recovered = 0
+    if (
+        args.media
+        and not refetch_all
+        and not args.subchat
+        and not args.media_ids
+        and args.split != "topics"
+    ):
+        retried, recovered = await retry_pending_media(
+            downloader, chat_identifier, existing_messages, messages, output_path
+        )
+
+    # Nothing new and the exports on disk are current: skip the rest of the
+    # work. Comments and the filters below can change the result regardless.
+    exported = run_state.get("exported")
+    unchanged = bool(
+        existing_messages
+        and not messages
+        and not recovered
+        and "since_id" in download_kwargs
+        and not (args.comments or args.split or args.subchat)
+        and not (args.keywords or getattr(args, "exclude_users", None))
+        and exported
+        and exported == _export_fingerprint(args, output_path)
+    )
+
     if existing_messages:
-        messages = _dedup_messages(existing_messages + messages)
+        if getattr(args, "repair", False):
+            # Repair re-walked the server, so ``messages`` holds fresh, live
+            # objects whose media can be downloaded. Put them first so they win
+            # dedup over the cached dicts (whose serialized media cannot be
+            # re-downloaded). Existing-only records not in the walk (comments,
+            # citations, deleted-on-server posts) are still preserved.
+            messages = _dedup_messages(messages + existing_messages)
+        else:
+            messages = _dedup_messages(existing_messages + messages)
 
     if args.comments and messages:
         # Under --media, download comment attachments into the same chat-level
@@ -593,10 +958,10 @@ async def process_chat_download(
 
     # Populate citations whose target falls outside the requested date window:
     # fetch any replied-to message ids that are referenced but not present.
-    if messages:
+    if messages and not unchanged:
         try:
             cited = await fetch_outside_window_citations(
-                downloader, chat_identifier, messages
+                downloader, chat_identifier, messages, known_missing=known_missing
             )
         except Exception as exc:  # pragma: no cover - best-effort enrichment
             downloader.logger.warning(f"Failed to fetch cited messages: {exc}")
@@ -625,6 +990,14 @@ async def process_chat_download(
             f"Filtered to {len(messages)} messages in subchat {args.subchat}"
         )
 
+    if getattr(args, "exclude_users", None):
+        before = len(messages)
+        messages = filter_out_excluded_users(messages, args.exclude_users)
+        downloader.logger.info(
+            f"Excluded {before - len(messages)} message(s) from excluded "
+            f"users ({args.exclude_users})"
+        )
+
     if args.keywords:
         kw_list = [k.strip() for k in args.keywords.split(",") if k.strip()]
         if kw_list:
@@ -642,6 +1015,19 @@ async def process_chat_download(
     msg_dates = [d for d in msg_dates if d]
     first_date = min(msg_dates).strftime("%Y-%m-%d") if msg_dates else None
     last_date = max(msg_dates).strftime("%Y-%m-%d") if msg_dates else None
+
+    # Report the date span so the GUI can advance the "only new messages"
+    # window (min date) after a fully-completed run.
+    if last_date:
+        emit_progress(
+            {
+                "type": "date_range",
+                "chat": str(chat_identifier),
+                "newest": last_date,
+                "oldest": first_date,
+            },
+            sink=getattr(downloader, "_progress_sink", None),
+        )
 
     keywords_data: List[Dict[str, Any]] = []
     if args.keywords:
@@ -686,7 +1072,7 @@ async def process_chat_download(
     downloader._forum_topic_titles = {}
     try:
         forum_entity = await downloader.get_entity(chat_identifier)
-        if getattr(forum_entity, "forum", False):
+        if getattr(forum_entity, "forum", False) and not unchanged:
             downloader._forum_topic_titles = await fetch_forum_topics(
                 downloader, forum_entity
             )
@@ -696,7 +1082,18 @@ async def process_chat_download(
     split_messages: Dict[str, List[Any]] = {}
     topic_dirs: Dict[str, Path] = {}
     try:
-        if args.split == "topics":
+        if unchanged:
+            downloader.logger.info("No new messages; exports are already up to date")
+            if args.media and not retried:
+                # Same report an empty media phase gives: the GUI relies on it
+                # to know whether the chat is complete.
+                emit_progress(
+                    MediaStats(
+                        unprocessed_files=downloader._outstanding_media
+                    ).to_event(),
+                    sink=getattr(downloader, "_progress_sink", None),
+                )
+        elif args.split == "topics":
             if args.subchat:
                 raise ValueError("--split topics is incompatible with --subchat")
 
@@ -804,6 +1201,18 @@ async def process_chat_download(
     except Exception as e:
         downloader.logger.exception(f"Failed to save messages: {e}")
         return {"chat_id": chat_identifier, "error": str(e)}
+
+    if not unchanged and output_path.exists():
+        try:
+            write_json_atomic(
+                _run_state_path(output_path),
+                {
+                    "exported": _export_fingerprint(args, output_path),
+                    "missing_citations": sorted(known_missing),
+                },
+            )
+        except OSError as e:  # only costs the next run some time
+            downloader.logger.debug(f"Could not save run state: {e}")
 
     entity = await downloader.get_entity(chat_identifier)
     chat_type = "unknown"

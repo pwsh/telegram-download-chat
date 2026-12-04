@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -13,10 +14,21 @@ from PySide6.QtWidgets import (
 
 
 class LogViewer(QWidget):
-    """A widget for displaying and managing log messages."""
+    """A widget for displaying and managing log messages.
+
+    The widget no longer manages its own height: it lives inside the main
+    window's vertical splitter, so the user drags the splitter handle to
+    resize it. Auto-scroll is "smart": new lines only scroll the view when
+    the user is already at the bottom, so scrolling up to read earlier
+    output is never interrupted.
+    """
 
     # Signal emitted when the log is copied to clipboard
     log_copied = Signal()
+
+    # How close (in scrollbar units) to the bottom still counts as "at the
+    # bottom" for auto-scroll purposes.
+    _AUTOSCROLL_SLACK = 4
 
     def __init__(self, parent=None):
         """Initialize the log viewer.
@@ -40,10 +52,6 @@ class LogViewer(QWidget):
 
         # Log text area
         self._setup_log_area(layout)
-
-        # Set initial state (collapsed by default)
-        self._is_expanded = False
-        self._update_expand_state()
 
     def _setup_header(self, parent_layout):
         """Set up the log header with controls.
@@ -106,27 +114,6 @@ class LogViewer(QWidget):
         """)
         header.addWidget(self.copy_btn)
 
-        # Expand/collapse button
-        self.expand_btn = QPushButton("+")
-        self.expand_btn.setToolTip("Expand log")
-        self.expand_btn.setFixedSize(24, 24)
-        self.expand_btn.setStyleSheet("""
-            QPushButton {
-                border: 1px solid #555;
-                padding: 0px;
-                background: #505050;
-                color: #e0e0e0;
-                font-weight: bold;
-                font-size: 14px;
-                border-radius: 3px;
-            }
-            QPushButton:hover {
-                background: #606060;
-                border-color: #777;
-            }
-        """)
-        header.addWidget(self.expand_btn)
-
         # Add stretch to push buttons to the right
         header.addStretch()
 
@@ -142,38 +129,59 @@ class LogViewer(QWidget):
         self.log_text.setReadOnly(True)
         self.log_text.setLineWrapMode(QTextEdit.NoWrap)
         self.log_text.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.log_text.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.log_text.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
 
-        # Set fixed height for one line and enable scrolling
         font = self.log_text.font()
-        font.setPointSize(12)  # Larger font size
+        font.setPointSize(10)
         self.log_text.setFont(font)
 
-        # Calculate heights
-        self._collapsed_height = int(self.log_text.fontMetrics().height() * 3.5)
-        self._expanded_height = int(self.log_text.fontMetrics().height() * 10.5)
+        # The splitter governs the height; just keep a sane minimum so the
+        # widget never collapses to nothing.
+        self.log_text.setMinimumHeight(int(self.log_text.fontMetrics().height() * 3))
+        self.log_text.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         parent_layout.addWidget(self.log_text)
 
     def _connect_signals(self):
         """Connect signals to slots."""
         self.copy_btn.clicked.connect(self.copy_to_clipboard)
-        self.expand_btn.clicked.connect(self.toggle_expand)
 
-        # Auto-scroll to bottom when text changes
-        self.log_text.textChanged.connect(
-            lambda: self.log_text.verticalScrollBar().setValue(
-                self.log_text.verticalScrollBar().maximum()
-            )
-        )
+    def _is_at_bottom(self) -> bool:
+        """Whether the view is scrolled to (or near) the bottom."""
+        bar = self.log_text.verticalScrollBar()
+        return bar.value() >= bar.maximum() - self._AUTOSCROLL_SLACK
 
     def append(self, text: str):
-        """Append text to the log.
+        """Append text to the log, auto-scrolling only when already at the bottom.
+
+        Every line gets a date+time stamp: lines from the CLI subprocess
+        already carry one (its logging format), so only unstamped lines —
+        GUI-side messages and raw subprocess output — are prefixed here.
 
         Args:
             text: Text to append
         """
-        self.log_text.append(text)
+        follow = self._is_at_bottom()
+        self.log_text.append(self._stamp_lines(text))
+        if follow:
+            bar = self.log_text.verticalScrollBar()
+            bar.setValue(bar.maximum())
+
+    @staticmethod
+    def _stamp_lines(text: str) -> str:
+        """Prefix each non-empty line lacking a timestamp with date+time."""
+        import re
+        from datetime import datetime
+
+        stamped = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        already = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}")
+        lines = []
+        for line in str(text).split("\n"):
+            if line.strip() and not already.match(line.strip()):
+                lines.append(f"{stamped} - {line}")
+            else:
+                lines.append(line)
+        return "\n".join(lines)
 
     def clear(self):
         """Clear the log."""
@@ -205,27 +213,3 @@ class LogViewer(QWidget):
 
             # Emit signal to notify parent
             self.log_copied.emit()
-
-    def toggle_expand(self):
-        """Toggle between expanded and collapsed state."""
-        self._is_expanded = not self._is_expanded
-        self._update_expand_state()
-
-    def _update_expand_state(self):
-        """Update the UI to reflect the current expand state."""
-        if self._is_expanded:
-            self.log_text.setFixedHeight(self._expanded_height)
-            self.expand_btn.setText("−")  # Minus sign
-            self.expand_btn.setToolTip("Collapse log")
-        else:
-            self.log_text.setFixedHeight(self._collapsed_height)
-            self.expand_btn.setText("+")  # Plus sign
-            self.expand_btn.setToolTip("Expand log")
-
-    def is_expanded(self) -> bool:
-        """Check if the log is expanded.
-
-        Returns:
-            bool: True if expanded, False if collapsed
-        """
-        return self._is_expanded

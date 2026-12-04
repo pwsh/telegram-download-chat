@@ -1,5 +1,11 @@
+# Runtime install list for the Windows distributions (build_windows.ps1 feeds
+# this to pip for the embeddable runtime's site-packages). Keep in sync with
+# pyproject.toml: the base `dependencies` plus the `gui` and `export` extras
+# that the shipped GUI needs. Anything not imported by src/ does not belong
+# here — it is dead weight in every distribution package.
 telethon>=1.43.0
 PyYAML>=6.0.0
+cryptg>=0.4
 PySide6-Essentials>=6.5.0
-qasync>=0.27.0
-psutil>=5.9.0
+reportlab>=4.0.0
+jinja2>=3.0.0

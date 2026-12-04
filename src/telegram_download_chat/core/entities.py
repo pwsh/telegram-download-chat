@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -14,8 +15,27 @@ from telethon.tl.types import (
     User,
 )
 
+from .auth import is_network_error
+
 
 class EntitiesMixin:
+    #: How long an id Telegram could not resolve is left alone (seconds).
+    #: Kept in memory only: a failure must never be stored as someone's name.
+    _FAILED_LOOKUP_TTL = 3600
+
+    def _note_failed_lookup(self, kind: str, peer_id: int) -> None:
+        if not hasattr(self, "_failed_lookups"):
+            self._failed_lookups = {}
+        self._failed_lookups[kind, peer_id] = time.monotonic()
+
+    def _lookup_failed_recently(self, kind: str, peer_id: int) -> bool:
+        """``kind`` keeps "no such user" from hiding a channel with that id."""
+        failed_at = getattr(self, "_failed_lookups", {}).get((kind, peer_id))
+        return (
+            failed_at is not None
+            and time.monotonic() - failed_at <= self._FAILED_LOOKUP_TTL
+        )
+
     async def fetch_user_name(self, user_id: int) -> str:
         try:
             if not self.client:
@@ -33,7 +53,9 @@ class EntitiesMixin:
             if not name:
                 name = user.username or str(user_id)
             return name
-        except Exception:
+        except Exception as e:
+            if not is_network_error(e):
+                self._note_failed_lookup("user", user_id)
             return str(user_id)
 
     def _save_config(self):
@@ -50,6 +72,8 @@ class EntitiesMixin:
         # sentinel, not a real name — ignore it so a later run can recover.
         if cached is not None and str(cached) != str(user_id):
             return cached
+        if self._lookup_failed_recently("user", user_id):
+            return str(user_id)
         fetched_name = await self.fetch_user_name(user_id)
         # Don't cache failures; they would permanently mask the real name.
         if str(fetched_name) != str(user_id):
@@ -76,6 +100,8 @@ class EntitiesMixin:
         cached_chat = self.config.get("chats_map", {}).get(peer_id)
         if cached_chat is not None and str(cached_chat) != str(peer_id):
             return cached_chat
+        if self._lookup_failed_recently("peer", peer_id):
+            return str(peer_id)
 
         entity = None
         try:
@@ -101,7 +127,10 @@ class EntitiesMixin:
                     )
             return name
 
-        return await self._get_user_display_name(peer_id)
+        name = await self._get_user_display_name(peer_id)
+        if self._lookup_failed_recently("user", peer_id):
+            self._note_failed_lookup("peer", peer_id)
+        return name
 
     def _get_sender_id(self, msg: Dict[str, Any]) -> Optional[int]:
         sender = msg.get("from_id") or msg.get("sender_id") or msg.get("peer_id")
@@ -203,8 +232,9 @@ class EntitiesMixin:
                         )
                         continue
 
-                self.logger.warning(
-                    f"Could not resolve ID {id_value} as any peer type, trying alternative methods..."
+                self.logger.info(
+                    f"Telegram won't resolve ID {id_value} directly (it is not in "
+                    "this account's cache); checking your dialogs for it…"
                 )
 
                 try:
@@ -227,7 +257,11 @@ class EntitiesMixin:
                     self.logger.debug(f"Direct entity access failed: {str(e)}")
 
                 self.logger.warning(
-                    f"Could not find entity with ID {id_value} using any method"
+                    f"Could not identify user/chat {id_value}: this account cannot "
+                    "see it (usually a deleted account, a user with strict privacy "
+                    "settings, or someone this session never interacted with). "
+                    f"Messages are kept; exports will show 'user{id_value}' instead "
+                    "of a display name."
                 )
                 return None
 

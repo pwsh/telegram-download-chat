@@ -33,6 +33,15 @@ class CLIOptions:
     keywords: Optional[str] = None
     preset: Optional[str] = None
     media: bool = False
+    media_max_size_mb: Optional[float] = None
+    media_min_size_mb: Optional[float] = None
+    media_skip_types: Optional[str] = None
+    media_skip_extensions: Optional[str] = None
+    media_ids: Optional[str] = None
+    exclude_users: Optional[str] = None
+    repair: bool = False
+    dedup: bool = False
+    progress_stats: bool = False
     overwrite: bool = False
     proxy_url: Optional[str] = None
     export_html: bool = False
@@ -44,6 +53,12 @@ class CLIOptions:
     comments_limit: Optional[int] = None
     comments_min_reactions: int = 0
     reactions: bool = False
+    # Headless batch mode: None = off, "" = use the GUI's saved chats from the
+    # app config, otherwise a path to a JSON file with chat configurations.
+    batch: Optional[str] = None
+    verify: bool = False
+    verify_hashes: bool = False
+    list_files: bool = False
 
 
 def parse_args(argv: Optional[list[str]] = None) -> CLIOptions:
@@ -54,6 +69,21 @@ def parse_args(argv: Optional[list[str]] = None) -> CLIOptions:
 
     parser.add_argument(
         "chat", nargs="?", help="Chat identifier (username, phone number, or chat ID)"
+    )
+    parser.add_argument(
+        "--batch",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="FILE",
+        help=(
+            "Run headless using the per-chat configurations saved by the GUI: "
+            "downloads every enabled chat with its own settings, one after "
+            "another. With no FILE, the chats saved in the app config are "
+            "used (configure them once on the GUI's Configuration tab). FILE may "
+            "point to a JSON file instead: a list of chat configurations or "
+            'an object with a "chats" key'
+        ),
     )
     parser.add_argument(
         "-o",
@@ -156,6 +186,137 @@ def parse_args(argv: Optional[list[str]] = None) -> CLIOptions:
         "--media",
         action="store_true",
         help="Download all media attachments (images, videos, audio, documents, etc.)",
+    )
+    parser.add_argument(
+        "--media-max-size-mb",
+        dest="media_max_size_mb",
+        type=float,
+        default=None,
+        help=(
+            "Skip media files larger than this size in MB (requires --media; "
+            "omit or 0 for no limit). Uses Telegram's declared file size, so "
+            "oversized files are skipped before any bytes are transferred"
+        ),
+    )
+    parser.add_argument(
+        "--list-files",
+        dest="list_files",
+        action="store_true",
+        help=(
+            "List the chat's media files (id, name, type, size, date, "
+            "author, and whether already downloaded) as structured events "
+            "for the GUI's selective-download manager; downloads nothing"
+        ),
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help=(
+            "Verify instead of download: re-walk the chat's message metadata "
+            "on the server (no media bytes) for the same date window and "
+            "report messages/attachments missing from the local export. "
+            "With --media, attachments are checked against the current "
+            "size/type filters. Works with --batch to audit every enabled "
+            "chat. Exit code is non-zero when anything is missing"
+        ),
+    )
+    parser.add_argument(
+        "--verify-hashes",
+        action="store_true",
+        help=(
+            "Cryptographic file integrity: during downloads, check each "
+            "file against Telegram's SHA-256 chunk hashes right after "
+            "transfer (a corrupt file is deleted and re-fetched next run) "
+            "and record its full-file SHA-256 in attachments/.hashes.json "
+            "for offline re-verification. With --verify, also deep-check "
+            "existing files against that manifest (and against Telegram for "
+            "files not yet recorded)"
+        ),
+    )
+    parser.add_argument(
+        "--media-min-size-mb",
+        dest="media_min_size_mb",
+        type=float,
+        default=None,
+        help=(
+            "Skip media files smaller than this size in MB (requires --media; "
+            "useful for excluding thumbnails and tiny files)"
+        ),
+    )
+    parser.add_argument(
+        "--media-ids",
+        dest="media_ids",
+        type=str,
+        default=None,
+        help=(
+            "Targeted download: fetch only these messages by id (no history "
+            "walk) and download their media. Comma-separated list, or @path "
+            "to a file with one id per line (requires --media; used by the "
+            "GUI's selective download queue). Already-present files are "
+            "validated and re-downloaded only when invalid"
+        ),
+    )
+    parser.add_argument(
+        "--exclude-users",
+        dest="exclude_users",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated sender ids to exclude, e.g. '12345,user6789' — "
+            "their messages (and media) are dropped before saving"
+        ),
+    )
+    parser.add_argument(
+        "--progress-stats",
+        dest="progress_stats",
+        action="store_true",
+        help=(
+            "Include downloaded/total size, current speed, and ETA in the "
+            "media download progress log lines"
+        ),
+    )
+    parser.add_argument(
+        "--dedup",
+        action="store_true",
+        help=(
+            "Skip downloading duplicate content: the same file re-posted in "
+            "other messages (same Telegram document id) reuses the already-"
+            "downloaded copy and is marked successful (requires --media; "
+            "index kept in attachments/.dedup.json)"
+        ),
+    )
+    parser.add_argument(
+        "--repair",
+        action="store_true",
+        help=(
+            "Check-and-repair mode: resume the download (fills missing "
+            "messages), and re-validate every already-downloaded file "
+            "against its expected size and recorded hash — corrupt or "
+            "incomplete files are deleted and re-downloaded"
+        ),
+    )
+    parser.add_argument(
+        "--media-skip-types",
+        dest="media_skip_types",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated media categories to exclude from download "
+            "(requires --media), e.g. 'images' or 'images,videos'. Valid: "
+            "images, videos, audio, stickers, documents, archives, contacts, "
+            "locations, polls, other"
+        ),
+    )
+    parser.add_argument(
+        "--media-skip-extensions",
+        dest="media_skip_extensions",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated filename extensions to always skip (requires "
+            "--media), e.g. 'webp,tgs,mp4'. The leading dot and case are "
+            "ignored, so 'webp', '.webp', and 'WEBP' are equivalent."
+        ),
     )
     parser.add_argument(
         "--no-fast-download",

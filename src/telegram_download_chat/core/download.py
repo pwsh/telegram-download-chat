@@ -7,6 +7,7 @@ from telethon.errors import FloodWaitError
 from telethon.tl.functions.messages import GetHistoryRequest
 
 from ..partial import PartialDownloadManager
+from .auth import is_network_error
 from .progress import emit_progress
 
 
@@ -16,6 +17,7 @@ class DownloadMixin:
         logger = getattr(self, "logger", None)
         self.partial_manager = PartialDownloadManager(self.make_serializable, logger)
         self._stop_requested = False
+        self._graceful_stop = False
         self._stop_file: Path | None = None
         self._current_entity: Any = None
 
@@ -92,8 +94,8 @@ class DownloadMixin:
         )
 
         while True:
-            if self._stop_requested or (self._stop_file and self._stop_file.exists()):
-                self._stop_requested = True
+            # Both stop modes halt new activity, including message fetching.
+            if self._check_stop_signal() is not None:
                 if not silent:
                     self.logger.info("Stop requested, breaking download loop...")
                 break
@@ -120,6 +122,22 @@ class DownloadMixin:
                     self._save_partial_messages(all_messages, output_path)
 
                 await asyncio.sleep(wait)
+                continue
+            except Exception as e:
+                if not is_network_error(e):
+                    raise
+                # Network dropped mid-fetch: save what we have, then wait for
+                # the connection to come back (with backoff) and re-issue the
+                # same request instead of failing the run.
+                if output_file and save_partial and all_messages:
+                    self._save_partial_messages(all_messages, output_path)
+                self.logger.warning(
+                    "Network error while fetching messages (%s) — waiting for "
+                    "the connection to recover",
+                    e,
+                )
+                if not await self.ensure_connected("fetching messages"):
+                    break  # user stop while offline
                 continue
 
             if not history.messages:
@@ -242,13 +260,42 @@ class DownloadMixin:
     ) -> tuple[list[Dict[str, Any]], int]:
         return self.partial_manager.load_messages(output_file)
 
-    def stop(self) -> None:
+    def stop(self, graceful: bool = False) -> None:
+        """Request a stop.
+
+        Args:
+            graceful: When True, no *new* work starts (message fetching stops,
+                queued media downloads are abandoned) but files already
+                transferring are allowed to finish. When False, in-flight
+                transfers are cancelled and their partial files deleted.
+        """
         self._stop_requested = True
+        self._graceful_stop = graceful
         if self._stop_file:
             try:
-                self._stop_file.touch()
+                self._stop_file.write_text("finish" if graceful else "now")
             except Exception:
                 pass
+
+    def _check_stop_signal(self) -> str | None:
+        """Poll the stop flag/file; returns "finish", "now", or None.
+
+        The stop file's content selects the mode ("finish" = graceful), so an
+        external controller (the GUI worker) can choose how to stop the CLI
+        subprocess. Once a stop is noticed the flags latch.
+        """
+        if not self._stop_requested:
+            stop_file = getattr(self, "_stop_file", None)
+            if stop_file and stop_file.exists():
+                self._stop_requested = True
+                try:
+                    content = stop_file.read_text(encoding="utf-8").strip().lower()
+                except OSError:
+                    content = ""
+                self._graceful_stop = content == "finish"
+        if not self._stop_requested:
+            return None
+        return "finish" if getattr(self, "_graceful_stop", False) else "now"
 
     def set_stop_file(self, stop_file_path: str) -> None:
         self._stop_file = Path(stop_file_path)

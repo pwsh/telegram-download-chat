@@ -86,6 +86,7 @@ def get_icon_path():
 def setup_logging():
     """Set up application logging."""
     # Create logs directory if it doesn't exist
+    from telegram_download_chat.core.log_files import CappedFileHandler
     from telegram_download_chat.paths import get_app_dir
 
     log_dir = get_app_dir() / "logs"
@@ -98,7 +99,7 @@ def setup_logging():
 
     # Set up file handler
     log_file = log_dir / "telegram_download_chat.log"
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler = CappedFileHandler(log_file)
     file_handler.setLevel(logging.DEBUG)
 
     # Set up console handler with DEBUG level
@@ -158,7 +159,12 @@ def main():
         app.setApplicationName("Telegram Download Chat")
         app.setApplicationVersion(__version__)
         app.setOrganizationName("TelegramDownloadChat")
-        app.setStyle("Fusion")  # Use Fusion style for consistent look across platforms
+
+        # Modern app-wide theme: Fusion base + Telegram-blue-accented
+        # stylesheet (dark/light variant follows the OS palette).
+        from telegram_download_chat.gui.utils.styles import apply_app_theme
+
+        apply_app_theme(app)
 
         # Show splash screen
         splash = show_splash_screen()

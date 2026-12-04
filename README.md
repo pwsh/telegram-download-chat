@@ -22,6 +22,12 @@ A powerful command-line, GUI and web interface utility to download and analyze T
 - Filter messages by sub-conversations from message threads
 
 
+## Documentation
+
+- This README: installation, CLI reference, GUI overview, configuration.
+- [docs/guides/](docs/guides/): focused guides — [selective downloads](docs/guides/selective-downloads.md), [verification & integrity](docs/guides/verification-and-integrity.md), [headless runs & scheduling](docs/guides/headless-and-scheduling.md), [performance tuning](docs/guides/performance-tuning.md).
+- [CHANGELOG.md](CHANGELOG.md): what's new.
+
 ## Usage
 
 For the first run, you will need to log in to your Telegram account. A browser window will open for authentication.
@@ -77,6 +83,40 @@ telegram-download-chat username --debug
 
 # Download messages with media attachments (photos, videos, documents, etc.)
 telegram-download-chat username --media
+
+# Skip media files larger than 50 MB (checked before any bytes are transferred)
+telegram-download-chat username --media --media-max-size-mb 50
+
+# Skip media files smaller than 1 MB (thumbnails, tiny files)
+telegram-download-chat username --media --media-min-size-mb 1
+
+# Download media but skip images (photos); videos, documents, audio still download
+telegram-download-chat username --media --media-skip-types images
+
+# Download only specific files by message id — fetches just those messages,
+# no history walk (or @path to a file of ids)
+telegram-download-chat username --media --media-ids 5410,5404
+
+# Exclude specific senders' messages (and their media)
+telegram-download-chat group_username --exclude-users "12345,user6789"
+
+# Check-and-repair: resume + re-validate every downloaded file, refetch bad ones
+telegram-download-chat username --media --repair
+
+# Verify a date window is fully downloaded (messages + attachments, no download)
+telegram-download-chat username --verify --media --min-date 2026-01-01
+
+# Cryptographic integrity: verify each file against Telegram's chunk hashes
+telegram-download-chat username --media --verify-hashes
+
+# Skip re-downloading duplicate content (same file re-posted elsewhere)
+telegram-download-chat username --media --dedup
+
+# Show downloaded/total size, speed, and ETA in the progress log
+telegram-download-chat username --media --progress-stats
+
+# Run every enabled chat from the GUI configuration headlessly
+telegram-download-chat --batch
 
 # Include media type indicators in TXT output (e.g. [photo], [file=report.pdf])
 telegram-download-chat username --media-placeholders
@@ -160,6 +200,19 @@ options:
   --keywords KEYWORDS  Only save messages containing these keywords (comma-separated)
   --preset PRESET     Use preset from config
   --media               Download media attachments to a separate folder
+  --media-max-size-mb N Skip media files larger than N MB (requires --media; omit or 0 for no limit)
+  --media-min-size-mb N Skip media files smaller than N MB (requires --media)
+  --media-skip-types T  Comma-separated media categories to exclude (requires --media), e.g. 'images' or 'images,videos'
+  --media-skip-extensions E  Comma-separated filename extensions to always skip (requires --media), e.g. 'webp,tgs'; leading dot and case ignored
+  --media-ids LIST      Targeted download: fetch only these messages by id (no history walk) and download their media; comma-separated, or @path to a file of ids
+  --exclude-users IDS   Drop messages (and media) from these sender ids before saving
+  --repair              Resume + re-validate every downloaded file (size + recorded hash); corrupt/incomplete files are re-downloaded
+  --dedup               Skip downloading duplicate content: the same file re-posted (same Telegram document id) reuses the existing copy
+  --progress-stats      Include downloaded/total size, current speed, and ETA in the media progress log lines
+  --verify              Audit instead of download: report messages/attachments missing from the local export (exit code 1 when incomplete)
+  --verify-hashes       Check files against Telegram's SHA-256 chunk hashes during download and record them in attachments/.hashes.json
+  --list-files          Emit the chat's media file list as structured events (powers the GUI selective-download manager)
+  --batch [FILE]        Headless run of the GUI-configured chats (or a JSON file of chat configurations)
   --no-fast-download    Disable parallel multi-connection media downloads (use single-stream Telethon downloader)
   --media-placeholders  Insert media type indicators (e.g. [photo], [file=name.pdf]) in TXT output
   --reactions           Append each message's reactions as an inline text suffix (e.g. [👍5 ❤️2]) in the TXT output
@@ -216,26 +269,41 @@ Windows build is available in the [releases](https://github.com/popstas/telegram
    telegram-download-chat gui
    ```
 
-### Portable Windows build (two-part, tiny updates)
+### Windows builds (one script, every distribution)
 
-A portable, no-installer Windows distribution is produced with
-`build_windows_embed.ps1`. It splits the distribution into two parts so updates
-are tiny:
+`build_windows.ps1` produces **all** Windows packages in a single run:
 
 ```powershell
-.\build_windows_embed.ps1
+.\build_windows.ps1
 ```
+
+Build a subset with `-Portable`, `-Installer`, or `-OneFile` (they combine;
+the default is everything). `dist\` is cleaned once at the start, so no stage
+overwrites another's output.
+
+The portable distribution is two-part on purpose, which keeps updates tiny.
 
 Outputs:
 
 - `dist\telegram-download-chat-base-<version>.zip` — the **first install**. Extract
-  anywhere and run `telegram-download-chat.cmd` (CLI) or the
-  `telegram-download-chat-gui.vbs` shortcut (GUI). No installer/registry changes.
+  anywhere and run `telegram-download-chat-gui.exe` (GUI — a real windowed
+  executable with the app icon, pinnable to the taskbar; compiled during the
+  build with the C# compiler that ships in Windows) or
+  `telegram-download-chat.cmd` (CLI). No installer/registry changes.
   It contains:
   - `runtime\` — the **base**: the official Windows *embeddable* CPython plus all
     third-party packages (PySide6/Qt, telethon, …) and the launchers. Installed
     once; only re-downloaded when Python or a dependency is bumped.
   - `app\` — our source package only.
+- `dist\telegram-download-chat-portable-<version>.zip` — the **self-contained
+  portable install**: the same tree plus a `portable.txt` marker, so all
+  application data (`config.yml`, the Telegram session, logs, and the default
+  downloads folder) lives in a `data\` folder next to the launchers instead of
+  `%APPDATA%`. Extract to a USB stick or any folder, double-click
+  `telegram-download-chat-gui.exe`, and everything stays inside that folder. (Any extracted base install can be made portable the same way: create an
+  empty `portable.txt` next to the launchers; put a path on its first
+  non-comment line to use a different data folder, or set the `TDC_DATA_DIR`
+  environment variable to override the data location entirely.)
 - `dist\app-<version>.zip` — the **update** (~150 KB). Each release ships just
   this; the base is reused.
 
@@ -254,22 +322,34 @@ changes only on a Python or dependency bump (then re-install the base zip). Note
 the embeddable Python minor version is pinned by the base, so any dependency's
 native `.pyd` is ABI-locked to it.
 
-#### Optional setup.exe (Inno Setup)
+#### setup.exe (Inno Setup)
 
-To wrap the portable tree into a classic `setup.exe` with Start Menu / desktop
-shortcuts and an uninstaller, install [Inno Setup 6](https://jrsoftware.org/isdl.php)
-and run:
+`build_windows.ps1` also compiles `installer.iss` into
+`dist\telegram-download-chat-v<version>-setup.exe` — a classic installer with
+Start Menu / desktop shortcuts and an uninstaller. This stage needs
+[Inno Setup](https://jrsoftware.org/isdl.php) 6 or newer (any installed version
+is found automatically); skip it with `-Portable` / `-OneFile` if it is not
+installed. The installer is **per-user** (installs under
+`%LOCALAPPDATA%\Programs`, no admin) on purpose, so the in-app "Update now" can
+swap `app\` in place without elevation.
 
-```powershell
-.\build_windows_installer.ps1
-```
+#### Single-file executables
 
-This runs `build_windows_embed.ps1` first, then compiles `installer.iss` into
-`dist\telegram-download-chat-v<version>-setup.exe`. The installer is **per-user**
-(installs under `%LOCALAPPDATA%\Programs`, no admin) on purpose, so the in-app
-"Update now" can swap `app\` in place without elevation. Releases publish this
-`telegram-download-chat-v<version>-setup.exe` alongside `app-<version>.zip` (the
-in-app update asset).
+Two one-file PyInstaller builds round out the set — no extraction, no folder:
+
+- `dist\telegram-download-chat.exe` — stores its data in the per-user location
+  (`%APPDATA%\telegram-download-chat`), like an installed app.
+- `dist\telegram-download-chat-portable-<version>.exe` — **fully portable in a
+  single file**: it keeps config, session, logs, and downloads in a `data`
+  folder next to the .exe, so you can drop it on a USB stick and nothing is
+  written anywhere else. (Built with `hooks/rthook_portable.py`, which defaults
+  `TDC_DATA_DIR` to the executable's own directory; an explicit `TDC_DATA_DIR`
+  still overrides it.)
+
+These trade size and startup time for convenience: each is a self-extracting
+~80 MB binary that unpacks on every launch, and neither supports the two-part
+in-app update — a new release means downloading the whole .exe again. For
+regular use prefer the installer or the portable zip.
 
 ### Web Interface
 
@@ -332,6 +412,16 @@ The configuration file is automatically created on first run in your application
 - **macOS**: `~/Library/Application Support/telegram-download-chat/config.yml`
 - **Linux**: `~/.local/share/telegram-download-chat/config.yml`
 
+**Portable mode**: if a `portable.txt` file exists next to the application (the
+folder with the launchers of the portable Windows build, the executable, or a
+source checkout root), all application data — `config.yml`, the Telegram
+session, logs, and the default downloads folder — is stored in a `data` folder
+beside that marker instead, making the install fully self-contained in one
+folder. The marker's first non-comment line may name a different data folder
+(relative to the marker or absolute). Setting the `TDC_DATA_DIR` environment
+variable points the data directory anywhere and takes precedence over the
+marker.
+
 #### Example Configuration
 
 ```yaml
@@ -342,6 +432,9 @@ settings:
   session_name: session     # Optional: Custom session file name
   request_delay: 1          # Delay between API requests in seconds
   max_retries: 5            # Maximum number of retry attempts
+  media_concurrency: 5      # Media files downloaded at once (1-10)
+  media_speed_limit_mbps: 0 # Total download speed cap in MB/s (0 = unlimited)
+  media_max_size_mb: 0      # Skip media files larger than this (0 = no limit)
   log_level: INFO           # Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
   log_file: app.log        # Path to log file (relative to app dir or absolute)
 
@@ -384,6 +477,125 @@ This feature is particularly useful for:
 - Filtering messages by user or date range (using `--min-date` or `--last-days`)
 
 The tool will process the archive and generate both JSON and TXT files with the exported messages.
+
+### Verifying a download is complete (--verify)
+
+To validate that all messages and attachments for a date range were actually
+downloaded, run the same command with `--verify`: it re-walks the chat's
+message *metadata* on the server (no media bytes are transferred) and
+compares it against your local `messages.json` and `attachments/` folder:
+
+```bash
+# Verify messages for a window
+telegram-download-chat @chat --verify --min-date 2026-01-01 --max-date 2026-01-31
+
+# Verify messages AND attachments (respects your size/type filters)
+telegram-download-chat @chat --verify --media --media-skip-types images
+
+# Audit every enabled chat from your GUI configuration
+telegram-download-chat --batch --verify --results-json
+```
+
+It reports: server vs. local message counts, missing message ids, messages
+deleted on the server (informational — not a failure), expected attachments
+(after `--media-skip-types` / `--media-max-size-mb` filtering), attachments
+missing from disk, and files whose size doesn't match Telegram's declared
+size (zero-byte/partial files). The exit code is 0 only when everything is
+present, so it can gate scheduled jobs. Verification itself downloads
+nothing; re-running the download in the default resume mode fills any
+reported gaps.
+
+In the GUI, the **Verify** button next to *Start Download* runs the same
+audit for every enabled chat; results appear in the log.
+
+#### Cryptographic integrity (--verify-hashes)
+
+Telegram serves SHA-256 hashes of every file in 128 KiB chunks
+(`upload.getFileHashes`). With `--verify-hashes` (GUI: the **Verify hashes**
+checkbox on the *Download media* row):
+
+- **During downloads**: each file is checked against Telegram's chunk hashes
+  immediately after transfer. A corrupt file is deleted on the spot (and
+  re-fetched on the next run) instead of silently landing in your archive.
+- **Recorded for later**: every verified file's full-file SHA-256 is written
+  to `<chat>/attachments/.hashes.json`, so future integrity checks run
+  entirely **offline** — no API calls, just re-hashing local files.
+- **With --verify**: existing files are deep-checked against that manifest;
+  files not yet recorded are checked against Telegram once and then added.
+  Any content mismatch marks the verification incomplete.
+
+```bash
+# Download with inline hash verification + hash recording
+telegram-download-chat @chat --media --verify-hashes
+
+# Later: deep integrity audit (offline for recorded files)
+telegram-download-chat @chat --verify --media --verify-hashes
+```
+
+Note: chunk hashes are not served for every media type (some photos); such
+files are still recorded in the manifest with their local SHA-256 so they
+are protected against later corruption.
+
+#### Files Telegram will not serve
+
+Some media can never be downloaded — typically deleted or self-destructing
+content, which Telegram signals with a file reference that expires and cannot
+be refreshed. Such terminal failures are recorded in
+`<chat>/attachments/.unavailable.json` (message id, reason, attempt count,
+whether it is permanent). `--verify` reports these separately
+("N attachment(s) are permanently unavailable on Telegram") and does **not**
+count them as missing, so an archive with unfetchable files can still verify
+as COMPLETE. If a recorded file later becomes downloadable, a successful
+download removes its entry automatically.
+
+Note: downloaded attachments have their file modification time set to when
+the message was posted, so files sort naturally by post date in a file
+manager.
+
+### Headless runs of your GUI configuration (--batch)
+
+Configure your chats once in the GUI (each with its own settings, download
+folder, and enabled flag — everything is saved automatically), then run the
+same set headlessly:
+
+```bash
+# Download every enabled chat from the GUI configuration, sequentially,
+# each with its own saved settings
+telegram-download-chat --batch
+
+# Or load the chat configurations from a JSON file instead
+telegram-download-chat --batch chats.json
+
+# Combine with --results-json for machine-readable output
+telegram-download-chat --batch --results-json
+```
+
+The JSON file may be a bare list of chat configurations or an object with a
+`chats` key. Keys mirror the GUI's per-chat settings (unknown keys are
+ignored; omitted keys use defaults):
+
+```json
+{
+  "chats": [
+    {"chat": "@durov", "media": true, "media_max_size_mb": 50},
+    {"chat": "https://t.me/+AbCdEf123456", "enabled": false},
+    {"chat": "@news", "comments": true, "output_dir": "D:/archives/news"}
+  ]
+}
+```
+
+Because the default download mode is *only new messages*, a scheduled
+`--batch` run is an incremental refresh — ideal for cron or Windows Task
+Scheduler:
+
+```text
+# Windows Task Scheduler action / cron line
+telegram-download-chat --batch
+```
+
+The process exit code is 0 only when every chat succeeded, so schedulers can
+detect failures. Authentication must already exist (log in once via the GUI
+or CLI); headless runs cannot prompt for a login code.
 
 ### Resuming Interrupted Downloads
 If the download is interrupted, you can simply run the same command again to resume from where it left off. The tool automatically saves progress to a temporary file.
@@ -442,12 +654,146 @@ For users who prefer a visual interface, the application includes an optional GU
 telegram-download-chat gui
 ```
 
+### Main interface
+
+The window is organized into tabs, with a persistent **status header** shown
+above them — the current stage (e.g. `Chat 1/2 — Stage 2/3: Downloading
+media`), which chat is being worked on, and the progress bar — so run state
+stays visible on any tab:
+
+- **Configuration** — the per-chat configuration list, a collapsible
+  **Global settings** section, and the live command preview. The
+  **Start Download / Verify / Stop** buttons sit under the status header
+  (below), so they are available from any tab.
+- **Files** — live download status per file and the selective-download
+  manager.
+- **Preview** — a text preview of the selected output file.
+- **Log** — the run log (auto-scrolls while you are at the bottom; stops
+  following when you scroll up to read).
+- **Convert** — convert existing exports.
+- **Settings** — API credentials, session, software update. (Download
+  performance and the scheduled refresh live under Configuration → Global
+  settings.)
+
+The **View** menu shows/hides each tab (Configuration, Convert, Files,
+Preview, Log); the choices persist across restarts.
+
+See also the focused guides in [docs/guides/](docs/guides/).
+
+### Configuration tab
+
+#### Global settings (all chats)
+
+A collapsible section at the top holds settings that apply to every chat:
+
+- **Base download folder** — the default download location
+  (`settings.save_path`). When a chat's *Save to folder* is empty, its files
+  go to a subfolder here named after the chat (sanitized to a valid folder
+  name).
+- **Concurrent downloads** (1–10) — how many media files transfer at once.
+  This is **live**: changing it during a run takes effect within a few
+  seconds — lowering it makes queued files wait for a free slot, raising it
+  puts idle workers back to work.
+- **Download speed limit** (MB/s, 0 = unlimited) — caps total bandwidth
+  across all concurrent files.
+- **Scheduled refresh** — re-run all enabled chats on an interval (see
+  Scheduling below).
+
+All of these save the moment you change them.
+
+#### Managing chats (per-chat configurations)
+
+The **Chats** selector holds one configuration per chat. Use **Add** /
+**Remove** to manage the list. Each chat has its own:
+
+- **Enabled** checkbox — untick to keep a chat configured but skip it when
+  Start is pressed (shown as "— disabled" in the selector).
+- **Save to folder** — a custom download location; empty = a subfolder of
+  the base download folder named after the chat.
+- **Settings for this chat** — every download preference is stored per chat:
+  - **Download mode** — *Only new messages (resume)* (default),
+    *Re-download everything (overwrite)*, or *Retrieve missing / fix corrupt
+    files (repair)* — repair resumes and also re-validates every downloaded
+    file (size + recorded hash), re-fetching anything missing or corrupt.
+  - **Exclude users** — comma-separated sender ids whose messages (and
+    media) are dropped before saving.
+  - **Media file size** — minimum and maximum bounds in MB; files outside
+    the range are skipped before any bytes are transferred.
+  - **Media types** — per-chat checkboxes for which categories to download
+    (images, videos, audio, documents, archives, stickers, polls, other
+    files); unchecked types are skipped. **Always skip extensions** — a
+    comma-separated list of filename extensions to never download.
+  - **Verify hashes** / **Skip duplicates** (dedup by Telegram document id)
+    on the *Download media* row, message limit, date window, HTML/PDF
+    export, channel comments (with a per-post limit), and more.
+  - **Only new messages** mode advances each chat's min date as content is
+    confirmed downloaded (oldest-first), so long runs persist progress and
+    the next run only fetches newer messages.
+
+Pressing **Start Download** runs the enabled chats one after another; the
+status header shows `Chat 2/3` progress and the Files tab accumulates results
+across the whole run. **Verify** audits instead of downloading (see
+[--verify](#verifying-a-download-is-complete---verify)).
+
+#### Command preview
+
+The **Command** box shows the exact CLI command for the selected chat,
+regenerated live as you edit the form. It can be copied, or edited directly
+to add flags the form does not expose — an edited command overrides the form
+until you click Reset (each non-empty line runs as its own job).
+
+#### Stopping and exiting
+
+Clicking **Stop** (or closing the window) while files are downloading asks
+whether to *finish the files currently in progress* (no new downloads start,
+in-flight transfers complete — recommended) or *stop now* / *exit now*, which
+cancels in-flight transfers and deletes their partially-downloaded files so
+no corrupt attachments are left on disk. "Finish downloads, then exit" closes
+the app automatically once the in-flight files are done.
+
+### Selective downloads (Files tab)
+
+Click **Retrieve file list** to scan the selected chat's media (metadata
+only, nothing is downloaded) and list every file with its download status,
+size, type, date, and author. Then:
+
+- **Filter** by status (not downloaded / downloaded / failed), type, size
+  range, name, or author.
+- **Check** the files you want — files not yet downloaded are checked by
+  default; **Select all (filtered)** / **Select none** operate on the
+  current filter.
+- **Download selected** queues exactly those files (via `--media-ids`).
+  Only the selected messages are fetched by id — the chat history is not
+  re-downloaded — and already-present files are validated (size + recorded
+  hash) and re-fetched only when invalid.
+
+See [docs/guides/selective-downloads.md](docs/guides/selective-downloads.md).
+
+### Scheduling (Configuration → Global settings)
+
+- **Scheduled refresh** — automatically re-run all enabled chats on an
+  interval (15 minutes to 24 hours). Combined with the default *Only new
+  messages* mode this periodically checks for and downloads only new
+  content. Runs are skipped while a download is already in progress. Stored
+  as `settings.auto_refresh_enabled` /
+  `settings.auto_refresh_interval_minutes`.
+
+All Global settings (base folder, concurrency, speed limit, scheduled
+refresh) **save immediately on change** — there is no Save button — and the
+concurrency change applies to a running download within a few seconds.
+
+### Download stats footer
+
+While media is downloading, the window footer shows the **remaining download
+size**, **current speed**, and **ETA**, visible on any tab. The CLI
+equivalent is `--progress-stats`, which appends those figures to the media
+progress log lines.
+
 ### Choosing What to Download (Chat Identifiers)
 
-The large **Chat** field at the top of the Download tab accepts the same
-identifiers as the CLI's positional `chat` argument (`@username, link or
-chat_id`). Enter exactly one of the following, depending on what you want to
-download:
+The **Chat ID/link** field accepts the same identifiers as the CLI's
+positional `chat` argument. Accepted identifiers, depending on what you want
+to download:
 
 | What you want to download | What to type in the Chat field | Notes |
 |---------------------------|--------------------------------|-------|
@@ -616,8 +962,20 @@ Welcome to the group!
    - Try with a smaller limit first
 
 3. **Slow Downloads**
-   - The tool respects Telegram's rate limits
-   - Increase `request_delay` in config for more reliable downloads
+   - Make sure the `cryptg` package is installed (`pip install cryptg`) — it is
+     a standard dependency, but without it Telegram traffic is decrypted in
+     pure Python, capping speed around 100–300 KB/s regardless of connection
+     count. The log warns at the start of a media run when it is missing.
+   - Telegram enforces a per-account bandwidth allowance (higher for Premium)
+     and does not expose it via the API — the only signals are FloodWait
+     replies and dropped sockets. When those appear the tool automatically
+     steps parallelism down (connections per file first, then simultaneous
+     files, ultimately to individual downloads) and reports it in the run
+     summary ("parallelism reduced N×").
+   - Persistent throttling usually means too much fan-out for the account:
+     lower **Concurrent downloads** in Settings → Downloads (or
+     `media_concurrency` in config).
+   - Increase `request_delay` in config for more reliable message fetching
    - Consider using a smaller `limit` parameter
 4. **Progress bar**
    - progress show 1000 messages by default

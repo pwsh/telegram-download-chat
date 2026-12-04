@@ -20,7 +20,10 @@ jobs:
       with:
         python-version: '3.12'
     
-    - name: Run Windows build script
+    - name: Install Inno Setup
+      run: choco install innosetup -y --no-progress
+
+    - name: Build all Windows distributions
       run: |
         # Extract version from tag if available, otherwise use 0.0.0
         if ("${{ github.ref }}" -like 'refs/tags/*') {
@@ -30,38 +33,20 @@ jobs:
         }
         Write-Host "Using version: $VERSION"
         $env:SETUPTOOLS_SCM_PRETEND_VERSION = $VERSION
+        # One run produces every package: the embeddable base + portable zips,
+        # the Inno Setup setup.exe, the in-app update payload (app-<v>.zip),
+        # and both one-file executables (standard + portable).
         .\build_windows.ps1
-    
-    - name: Upload Windows artifact
+
+    - name: Upload Windows artifacts
       uses: actions/upload-artifact@v4
       with:
         name: telegram-download-chat-windows
-        path: dist/telegram-download-chat.exe
-        if-no-files-found: error
-
-    - name: Install Inno Setup
-      run: choco install innosetup -y --no-progress
-
-    - name: Build two-part installer (setup.exe + app update zip)
-      run: |
-        # Same version resolution as the one-file build above.
-        if ("${{ github.ref }}" -like 'refs/tags/*') {
-          $VERSION = "${{ github.ref }}" -replace 'refs/tags/v',''
-        } else {
-          $VERSION = "0.0.0"
-        }
-        $env:SETUPTOOLS_SCM_PRETEND_VERSION = $VERSION
-        # Rebuilds dist\ (embeddable base + app\) then compiles installer.iss
-        # into dist\telegram-download-chat-v<version>-setup.exe; also emits
-        # dist\app-<version>.zip (the asset the in-app updater downloads).
-        .\build_windows_installer.ps1
-
-    - name: Upload installer artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: telegram-download-chat-installer
         path: |
+          dist/telegram-download-chat.exe
           dist/telegram-download-chat-v*-setup.exe
+          dist/telegram-download-chat-portable-*.exe
+          dist/telegram-download-chat-portable-*.zip
           dist/app-*.zip
         if-no-files-found: error
 
@@ -159,12 +144,6 @@ jobs:
         name: telegram-download-chat-windows
         path: artifacts/windows
 
-    - name: Download installer artifacts
-      uses: actions/download-artifact@v4
-      with:
-        name: telegram-download-chat-installer
-        path: artifacts/installer
-
     # - name: Download macOS artifact
     #   uses: actions/download-artifact@v4
     #   with:
@@ -206,7 +185,9 @@ jobs:
         prerelease: false
         files: |
           artifacts/windows/telegram-download-chat.exe
-          artifacts/installer/telegram-download-chat-v*-setup.exe
-          artifacts/installer/app-*.zip
+          artifacts/windows/telegram-download-chat-v*-setup.exe
+          artifacts/windows/telegram-download-chat-portable-*.exe
+          artifacts/windows/telegram-download-chat-portable-*.zip
+          artifacts/windows/app-*.zip
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

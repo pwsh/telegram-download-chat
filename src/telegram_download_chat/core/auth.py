@@ -8,9 +8,82 @@ from telethon.tl.types import Channel, Chat, User
 
 from ..paths import get_app_dir
 from .auth_utils import TelegramAuth
+from .log_files import mask_phone
+
+
+def is_network_error(e: BaseException) -> bool:
+    """Whether an exception indicates a dropped/unreachable network.
+
+    ConnectionError covers Telethon's disconnections; OSError covers raw
+    socket failures (WinError 10054/10065, unreachable host, DNS).
+    TimeoutError-flavored errors surface when the link silently dies.
+    """
+    import asyncio
+
+    return isinstance(e, (ConnectionError, asyncio.TimeoutError, TimeoutError)) or (
+        isinstance(e, OSError) and not isinstance(e, PermissionError)
+    )
 
 
 class AuthMixin:
+    #: Longest single wait between reconnection attempts.
+    _RECONNECT_MAX_DELAY = 60.0
+
+    async def ensure_connected(self, context: str = "") -> bool:
+        """Wait (indefinitely, with exponential backoff) until reconnected.
+
+        Called by the download paths when a request dies with a network error
+        so a dropped connection pauses the run instead of failing it. Returns
+        True once the client is connected again; returns False only when a
+        user stop was requested while waiting (the caller should abort).
+        """
+        import asyncio
+
+        delay = 1.0
+        attempt = 0
+        while True:
+            # Honor a user stop while offline — don't block the stop button.
+            checker = getattr(self, "_check_stop_signal", None)
+            if checker is not None and checker() is not None:
+                self.logger.info("Stop requested while waiting for the network")
+                return False
+            try:
+                if self.client and self.client.is_connected():
+                    if attempt:
+                        self.logger.info(
+                            "Reconnected to Telegram%s after %d attempt(s)",
+                            f" ({context})" if context else "",
+                            attempt,
+                        )
+                    return True
+                if self.client:
+                    await self.client.connect()
+                    if self.client.is_connected():
+                        self.logger.info(
+                            "Reconnected to Telegram%s after %d attempt(s)",
+                            f" ({context})" if context else "",
+                            attempt + 1,
+                        )
+                        return True
+                    # Still down: fall through to the backoff sleep below —
+                    # never spin without waiting.
+            except Exception as e:
+                self.logger.debug("Reconnect attempt failed: %s", e)
+            attempt += 1
+            self.logger.warning(
+                "Network connection lost%s — retrying in %.0fs (attempt %d)",
+                f" ({context})" if context else "",
+                delay,
+                attempt,
+            )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, self._RECONNECT_MAX_DELAY)
+
+    @staticmethod
+    def _is_network_error(e: BaseException) -> bool:
+        """Whether an exception indicates a dropped/unreachable network."""
+        return is_network_error(e)
+
     async def connect(
         self,
         phone: str = None,
@@ -59,7 +132,7 @@ class AuthMixin:
             self.client = self.telegram_auth.client
             is_authorized = self.telegram_auth.is_authenticated()
             self.logger.debug(
-                f"Connection status: is_authorized={is_authorized}, phone={phone}"
+                f"Connection status: is_authorized={is_authorized}, phone={mask_phone(phone)}"
             )
 
             if cli and not is_authorized:
@@ -90,9 +163,7 @@ class AuthMixin:
             self.logger.error(error_msg)
             raise ValueError(error_msg) from e
         except PhoneNumberInvalidError as e:
-            error_msg = (
-                f"Invalid phone number: {phone}. Please check your phone number."
-            )
+            error_msg = f"Invalid phone number: {mask_phone(phone)}. Please check your phone number."
             self.logger.error(error_msg)
             raise ValueError(error_msg) from e
         except ValueError as e:
@@ -138,7 +209,9 @@ class AuthMixin:
             getattr(me, "username", None) or getattr(me, "phone", "")
         )
 
-        self.logger.info(f"Successfully connected as {me.username or me.phone}")
+        self.logger.info(
+            f"Successfully connected as {me.username or mask_phone(me.phone)}"
+        )
 
     async def close(self) -> None:
         if self.client and self.client.is_connected():

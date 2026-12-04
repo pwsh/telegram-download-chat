@@ -116,9 +116,9 @@ async def test_download_all_media_emits_media_events(tmp_path):
 
     async def fake_download(msg, ad):
         mid = msg["id"]
-        return ad / "images" / f"{mid}.jpg"
+        return ad / "images" / f"{mid}.jpg", "downloaded", 1000
 
-    d.download_message_media = AsyncMock(side_effect=fake_download)
+    d._download_message_media_detailed = AsyncMock(side_effect=fake_download)
 
     messages = [
         {"id": 1, "media": object()},
@@ -133,9 +133,12 @@ async def test_download_all_media_emits_media_events(tmp_path):
     currents = sorted(e["current"] for e in media_events)
     assert currents == [1, 2, 3]
     assert all(e["total"] == 3 for e in media_events)
-    # Each event carries the downloaded file's relative path.
+    # Each event carries the downloaded file's relative path plus how it was
+    # handled and its size (so the GUI can render per-file status rows).
     files = {e["file"] for e in media_events}
     assert files == {"images/1.jpg", "images/2.jpg", "images/3.jpg"}
+    assert all(e["status"] == "downloaded" for e in media_events)
+    assert all(e["bytes"] == 1000 for e in media_events)
 
 
 @pytest.mark.asyncio
@@ -143,13 +146,16 @@ async def test_download_all_media_file_none_on_failure(tmp_path):
     events = []
     d = _make_media_downloader(events)
     attachments_dir = tmp_path / "attachments"
-    d.download_message_media = AsyncMock(return_value=None)
+    d._download_message_media_detailed = AsyncMock(return_value=(None, "failed", None))
 
     await d.download_all_media([{"id": 7, "media": object()}], attachments_dir)
 
     media_events = [e for e in events if e.get("type") == "media"]
     assert len(media_events) == 1
-    assert media_events[0]["file"] is None
+    # Nothing landed on disk, but the event still names the intended file via
+    # the predicted path so the GUI can render a "Failed" row for it.
+    assert media_events[0]["file"] == "other/7_x.bin"
+    assert media_events[0]["status"] == "failed"
 
 
 @pytest.mark.asyncio
@@ -164,9 +170,9 @@ async def test_download_all_media_skips_text_only_messages(tmp_path):
     attachments_dir = tmp_path / "attachments"
 
     async def fake_download(msg, ad):
-        return ad / "images" / f"{msg['id']}.jpg"
+        return ad / "images" / f"{msg['id']}.jpg", "downloaded", None
 
-    d.download_message_media = AsyncMock(side_effect=fake_download)
+    d._download_message_media_detailed = AsyncMock(side_effect=fake_download)
 
     # One media message buried in text-only messages.
     messages = [{"id": i} for i in range(1, 1000)] + [{"id": 1000, "media": object()}]
@@ -176,8 +182,8 @@ async def test_download_all_media_skips_text_only_messages(tmp_path):
     assert len(media_events) == 1
     assert media_events[0]["current"] == 1
     assert media_events[0]["total"] == 1
-    # download_message_media is only attempted for the media-carrying message.
-    assert d.download_message_media.await_count == 1
+    # The download is only attempted for the media-carrying message.
+    assert d._download_message_media_detailed.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -201,9 +207,9 @@ async def test_download_all_media_skips_non_downloadable_media(tmp_path):
     d.get_filename = lambda media: "1.jpg" if media is downloadable else None
 
     async def fake_download(msg, ad):
-        return ad / "images" / f"{msg['id']}.jpg"
+        return ad / "images" / f"{msg['id']}.jpg", "downloaded", None
 
-    d.download_message_media = AsyncMock(side_effect=fake_download)
+    d._download_message_media_detailed = AsyncMock(side_effect=fake_download)
 
     messages = [
         {"id": 1, "media": downloadable},
@@ -217,7 +223,7 @@ async def test_download_all_media_skips_non_downloadable_media(tmp_path):
     assert media_events[0]["total"] == 1
     assert media_events[0]["file"] == "images/1.jpg"
     # The non-downloadable preview is never attempted.
-    assert d.download_message_media.await_count == 1
+    assert d._download_message_media_detailed.await_count == 1
 
 
 # ---------------------------------------------------------------------------

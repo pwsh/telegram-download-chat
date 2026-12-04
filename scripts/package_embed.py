@@ -3,7 +3,7 @@
 
 Produces the small ``app-<version>.zip`` (our source package only) that each
 release ships; the heavy ``runtime/`` base is assembled by
-``build_windows_embed.ps1``. This script is intentionally self-contained
+``build_windows.ps1``. This script is intentionally self-contained
 (stdlib only, no import of the project) so it runs in any build environment and
 is unit-testable on any OS.
 

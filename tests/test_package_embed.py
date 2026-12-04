@@ -4,7 +4,7 @@
 distribution: it builds the tiny ``app-<version>.zip`` (our source only) and
 applies it onto an installed tree by atomically swapping the ``app/`` directory.
 The heavy ``runtime/`` base (embeddable CPython + all deps) is produced by
-``build_windows_embed.ps1`` and is out of scope for these unit tests.
+``build_windows.ps1`` and is out of scope for these unit tests.
 """
 
 import importlib.util
@@ -57,7 +57,7 @@ def test_build_app_zip_contents(tmp_path):
 
 
 def test_build_script_uses_embeddable_python_and_packager():
-    text = (Path(__file__).resolve().parents[1] / "build_windows_embed.ps1").read_text(
+    text = (Path(__file__).resolve().parents[1] / "build_windows.ps1").read_text(
         encoding="utf-8"
     )
     assert "embed" in text.lower()

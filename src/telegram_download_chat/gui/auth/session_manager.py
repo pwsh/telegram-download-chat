@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QInputDialog, QLineEdit, QMessageBox
 
 from ...core import TelegramAuth, TelegramChatDownloader
 from ...core.auth_utils import TelegramAuthError
+from ...core.log_files import mask_phone
 from ...paths import get_app_dir
 
 
@@ -42,7 +43,7 @@ class SessionManager:
                 QMessageBox.critical(tab, "Error", error_msg)
                 return
 
-            logging.info(f"Attempting login with phone: {phone}")
+            logging.info(f"Attempting login with phone: {mask_phone(phone)}")
 
             # If the user hasn't requested a verification code yet, the
             # `phone_code_hash` attribute will be empty. Earlier versions
@@ -70,7 +71,6 @@ class SessionManager:
 
                 if hasattr(tab, "phone_code_hash") and tab.phone_code_hash:
                     sign_in_kwargs["phone_code_hash"] = tab.phone_code_hash
-                    logging.info(f"Using phone_code_hash: {tab.phone_code_hash}")
                 else:
                     logging.warning(
                         "No phone_code_hash found, attempting direct sign in"
@@ -116,8 +116,7 @@ class SessionManager:
                     f"Successfully logged in as {name} (@{username})",
                 )
 
-                tab.config.set("settings.phone", phone)
-                tab.config.save()
+                tab._save_config_keys({"settings.phone": phone})
 
                 await tab.telegram_auth.client.disconnect()
 
@@ -179,9 +178,9 @@ class SessionManager:
     async def _do_logout_async(self) -> None:
         tab = self.tab
         try:
-            session_path = Path(
-                tab.config.get("session_path", get_app_dir() / "session.session")
-            )
+            from telegram_download_chat.paths import resolve_session_path
+
+            session_path = resolve_session_path(tab.config.get("session_path", ""))
             telegram_auth = getattr(tab, "telegram_auth", None)
 
             if telegram_auth is None:

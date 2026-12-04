@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlparse
@@ -18,6 +19,8 @@ from telethon.errors import (
     RPCError,
     SessionPasswordNeededError,
 )
+
+from .log_files import mask_phone
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +141,101 @@ class TelegramAuth:
                 self.api_hash,
                 **kwargs,
             )
-            await self.client.connect()
+            # The Telethon session is a SQLite file. When another instance (the
+            # GUI validating the session, an overlapping scheduled refresh, a
+            # still-exiting previous run) has it open, SQLite raises "database
+            # is locked". Wait for the lock instead of failing instantly, and
+            # retry the connect a few times to ride out a brief overlap.
+            self._set_session_busy_timeout(5000)
+            await self._connect_with_lock_retry()
             self._is_authenticated = await self.client.is_user_authorized()
+
+    def _set_session_busy_timeout(self, ms: int) -> None:
+        """Ask SQLite to wait up to ``ms`` for a lock before erroring.
+
+        Best-effort: reaches into the Telethon SQLite session's connection,
+        which may not exist yet on every Telethon version. Failure here is
+        harmless — the retry loop still covers a locked session.
+        """
+        try:
+            session = getattr(self.client, "session", None)
+            conn = getattr(session, "_conn", None)
+            if conn is not None:
+                conn.execute(f"PRAGMA busy_timeout = {int(ms)}")
+        except Exception:
+            pass
+
+    #: Backoff schedule (seconds) for network failures on the initial connect
+    #: — roughly three minutes of retries before giving up with a clear error.
+    _NETWORK_BACKOFF = (1, 2, 4, 8, 16, 32, 60, 60)
+
+    async def _connect_with_lock_retry(
+        self, attempts: int = 5, base_delay: float = 0.6
+    ) -> None:
+        """Connect, retrying transient failures with backoff.
+
+        Two transient cases are ridden out rather than aborting the run: a
+        locked session database (another instance briefly holds the SQLite
+        file) and a network outage (no connectivity at launch — retried on
+        the :data:`_NETWORK_BACKOFF` schedule before failing with an
+        actionable message).
+        """
+        last_error: Optional[Exception] = None
+        network_failures = 0
+        attempt = 0
+        while True:
+            try:
+                await self.client.connect()
+                if attempt or network_failures:
+                    logger.info(
+                        "Connected after %d retr%s.",
+                        attempt + network_failures,
+                        "y" if attempt + network_failures == 1 else "ies",
+                    )
+                return
+            except sqlite3.OperationalError as e:
+                if "database is locked" not in str(e).lower():
+                    raise
+                last_error = e
+                attempt += 1
+                if attempt >= attempts:
+                    raise TelegramAuthError(
+                        "The Telegram session file is locked by another "
+                        "instance. Close any other running copy of this app "
+                        "(including a scheduled refresh or a previous download "
+                        "that is still exiting) and try again."
+                    ) from last_error
+                # Refresh the busy timeout on any connection opened by the
+                # failed attempt, then wait a little longer each time.
+                self._set_session_busy_timeout(5000)
+                wait = base_delay * attempt
+                logger.warning(
+                    "Session database is locked (another instance is using "
+                    "it); retrying in %.1fs (%d/%d).",
+                    wait,
+                    attempt,
+                    attempts,
+                )
+                await asyncio.sleep(wait)
+            except (ConnectionError, asyncio.TimeoutError, TimeoutError, OSError) as e:
+                last_error = e
+                if network_failures >= len(self._NETWORK_BACKOFF):
+                    raise TelegramAuthError(
+                        "Could not reach Telegram: the network appears to be "
+                        "down (retried for several minutes). Check your "
+                        "internet connection and try again."
+                    ) from last_error
+                wait = self._NETWORK_BACKOFF[network_failures]
+                network_failures += 1
+                logger.warning(
+                    "Network error connecting to Telegram (%s) — retrying in "
+                    "%ds (%d/%d).",
+                    e,
+                    wait,
+                    network_failures,
+                    len(self._NETWORK_BACKOFF),
+                )
+                await asyncio.sleep(wait)
 
     async def request_code(self, phone: str) -> Optional[str]:
         """Request a login code from Telegram.
@@ -151,7 +247,7 @@ class TelegramAuth:
             TelegramAuthError: If there's an error requesting the code
         """
         try:
-            logger.debug(f"Requesting code for phone: {phone}")
+            logger.debug(f"Requesting code for phone: {mask_phone(phone)}")
 
             # Ensure client is properly initialized
             if not self.client:
@@ -224,9 +320,7 @@ class TelegramAuth:
                 # Add phone_code_hash if available
                 if phone_code_hash:
                     sign_in_kwargs["phone_code_hash"] = phone_code_hash
-                    logging.debug(
-                        f"Attempting sign in with phone_code_hash: {phone_code_hash}"
-                    )
+                    logging.debug("Attempting sign in with phone_code_hash")
                 else:
                     logging.debug("Attempting sign in without phone_code_hash")
 
@@ -339,12 +433,25 @@ class TelegramAuth:
         return self._is_authenticated
 
     async def close(self) -> None:
-        """Close the Telegram client connection."""
+        """Close the Telegram client connection.
+
+        ``disconnect()`` writes session state back to the SQLite file, so when
+        another instance holds the lock it can raise "database is locked".
+        That is harmless at teardown (the auth key is already persisted), and
+        must not surface as a validation/connection error — swallow it and
+        drop the client reference regardless.
+        """
         if self.client:
-            if self.client.is_connected():
-                await self.client.disconnect()
-            self.client = None
-            self._is_authenticated = False
+            try:
+                if self.client.is_connected():
+                    await self.client.disconnect()
+            except sqlite3.OperationalError as e:
+                if "database is locked" not in str(e).lower():
+                    raise
+                logger.debug("Ignoring locked session during disconnect: %s", e)
+            finally:
+                self.client = None
+                self._is_authenticated = False
 
     def __del__(self):
         """Ensure the client is properly closed when the object is destroyed."""
