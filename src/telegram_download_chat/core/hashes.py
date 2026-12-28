@@ -173,10 +173,7 @@ class HashManifest:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
-                json.dumps(self._data, ensure_ascii=False, indent=1, sort_keys=True),
-                encoding="utf-8",
-            )
+            write_json_atomic(self.path, self._data, indent=1, sort_keys=True)
             self._dirty = False
         except OSError as e:
             log.warning("Could not write hash manifest %s: %s", self.path, e)
@@ -217,6 +214,10 @@ class UnavailableManifest:
     #: After this many failures a file is retried once a day, not every run.
     _EAGER_ATTEMPTS = 5
     _BACKOFF_SECONDS = 24 * 3600
+    #: After this many it is retried weekly and no longer counts as missing
+    #: when deciding whether the chat is complete.
+    _GIVE_UP_ATTEMPTS = 10
+    _GIVE_UP_BACKOFF_SECONDS = 7 * 24 * 3600
 
     def __init__(self, attachments_dir: Path) -> None:
         self.path = Path(attachments_dir) / UNAVAILABLE_FILENAME
@@ -282,6 +283,9 @@ class UnavailableManifest:
     ) -> Tuple[Dict[str, int], int]:
         """Files to retry now, and how many are waiting out their backoff.
 
+        The second number leaves out files that keep failing (:meth:`gave_up`):
+        they must not hold the chat back.
+
         Only entries belonging to ``post_ids`` count: comment attachments share
         this manifest but their ids come from a different chat.
         """
@@ -295,14 +299,23 @@ class UnavailableManifest:
                 continue
             if entry.get("permanent") or mid not in post_ids:
                 continue
-            if (
+            waited = now - (entry.get("last_attempt") or 0)
+            if self.gave_up(key):
+                if waited >= self._GIVE_UP_BACKOFF_SECONDS:
+                    due[key] = mid
+            elif (
                 int(entry.get("attempts") or 0) >= self._EAGER_ATTEMPTS
-                and now - (entry.get("last_attempt") or 0) < self._BACKOFF_SECONDS
+                and waited < self._BACKOFF_SECONDS
             ):
                 deferred += 1
             else:
                 due[key] = mid
         return due, deferred
+
+    def gave_up(self, rel_path: str) -> bool:
+        """Whether this file has failed so often that it is retried weekly."""
+        entry = self.get(rel_path) or {}
+        return int(entry.get("attempts") or 0) >= self._GIVE_UP_ATTEMPTS
 
     def clear(self, rel_path: str) -> None:
         """Drop the entry after a later successful download."""
@@ -375,10 +388,7 @@ class DedupIndex:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
-                json.dumps(self._data, ensure_ascii=False, indent=1, sort_keys=True),
-                encoding="utf-8",
-            )
+            write_json_atomic(self.path, self._data, indent=1, sort_keys=True)
             self._dirty = False
         except OSError as e:
             log.warning("Could not write dedup index %s: %s", self.path, e)

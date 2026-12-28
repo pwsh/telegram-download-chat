@@ -3,7 +3,7 @@
 # pyproject.toml: the base `dependencies` plus the `gui` and `export` extras
 # that the shipped GUI needs. Anything not imported by src/ does not belong
 # here — it is dead weight in every distribution package.
-telethon>=1.43.0
+telethon>=1.46.0
 PyYAML>=6.0.0
 cryptg>=0.4
 PySide6-Essentials>=6.5.0

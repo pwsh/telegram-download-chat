@@ -406,6 +406,7 @@ class MessagesMixin:
 
         attachments_dir = self.get_attachments_dir(output_path)
         serializable_messages = []
+        self._forget_failed_senders(messages)
         preserved_ids: set = set()  # IDs whose attachment_path was kept from prior run
         for msg in messages:
             try:
@@ -463,6 +464,8 @@ class MessagesMixin:
             except Exception as e:
                 self.logger.warning(f"Failed to serialize message: {e}")
 
+        self._save_failed_lookups()
+
         # Forum supergroups: stamp topic titles fetched at download time so the
         # HTML/PDF export can name topics even when their topic-create messages
         # fall outside a windowed download.
@@ -486,6 +489,7 @@ class MessagesMixin:
                 media_placeholders=media_placeholders,
                 reactions=reactions,
             )
+            self._save_failed_lookups()
             txt_path_relative = get_relative_to_downloads_dir(txt_path)
             self.logger.info(f"Saved {saved} messages to {txt_path_relative}")
 

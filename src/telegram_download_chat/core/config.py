@@ -11,6 +11,7 @@ from ..paths import (
     get_default_config,
     get_default_config_path,
 )
+from .atomic import open_atomic
 from .log_files import CappedFileHandler
 
 
@@ -62,7 +63,7 @@ class ConfigMixin:
                         "api_hash"
                     )
 
-                with open(config_path, "w", encoding="utf-8") as f:
+                with open_atomic(config_path, ".dl.tmp") as f:
                     yaml.safe_dump(loaded_config, f, default_flow_style=False)
 
             return self._merge_configs(default_config, loaded_config)
@@ -126,12 +127,35 @@ class ConfigMixin:
         self.logger.addHandler(console_handler)
         self.logger.propagate = False
 
-        logging.getLogger("telethon").setLevel(logging.WARNING)
+        # Telethon explains failed requests only in its own warnings.
+        telethon_logger = logging.getLogger("telethon")
+        telethon_logger.setLevel(logging.WARNING)
+        telethon_logger.handlers[:] = self.logger.handlers
+        telethon_logger.propagate = False
         logging.getLogger("asyncio").setLevel(logging.WARNING)
 
         from telegram_download_chat.core import Path
 
     def _save_config(self) -> None:
-        """Save the current config to the config file."""
-        with open(self.config_path, "w", encoding="utf-8") as f:
-            yaml.safe_dump(self.config, f, allow_unicode=True)
+        """Add the names learned by this run to the config file.
+
+        Only the names: the app window may have changed settings since this
+        process loaded its copy, and writing that copy back would undo them.
+        """
+        new_names = getattr(self, "_new_names", None)
+        if not new_names:
+            return
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                current = yaml.safe_load(f)
+            if not isinstance(current, dict):
+                raise ValueError("config is not a mapping")
+            for section, names in new_names.items():
+                current[section] = {**(current.get(section) or {}), **names}
+            # Not ".tmp": the app window uses that name for its own saves.
+            with open_atomic(self.config_path, ".dl.tmp") as f:
+                yaml.safe_dump(current, f, allow_unicode=True, sort_keys=False)
+        except (OSError, ValueError, yaml.YAMLError) as e:
+            self.logger.warning("Could not save new names to the config: %s", e)
+            return
+        self._new_names = {}

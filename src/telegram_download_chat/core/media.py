@@ -238,6 +238,9 @@ class MediaStats:
     # Deliberately NOT part of failed_files: they can never succeed, so they
     # must not block the only-new-messages min-date advance forever.
     unavailable_files: int = 0
+    # Failed again after many earlier attempts. Retried weekly; like
+    # unavailable files they must not block the min-date advance forever.
+    given_up_files: int = 0
     # Files never attempted because the run was stopped early (graceful stop
     # leaves the rest of the queue untouched). They are not failures, but a
     # run that skipped them must not claim completeness.
@@ -253,7 +256,8 @@ class MediaStats:
         The machine-readable form of ``repair_summary``'s "Result: COMPLETE"
         line, valid for any media run: no failed downloads, no hash
         mismatches, and nothing left unattempted by an early stop.
-        Permanently-unavailable files do not count against completeness.
+        Permanently-unavailable files, and those that keep failing, do not
+        count against completeness.
         """
         return (self.failed_files + self.hash_failures + self.unprocessed_files) == 0
 
@@ -299,6 +303,7 @@ class MediaStats:
             "deduplicated_files": self.deduplicated_files,
             "deduplicated_bytes": self.deduplicated_bytes,
             "unavailable_files": self.unavailable_files,
+            "given_up_files": self.given_up_files,
             "unprocessed_files": self.unprocessed_files,
             "run_complete": self.run_complete,
             "expired_reference_retries": self.expired_reference_retries,
@@ -346,6 +351,10 @@ class MediaStats:
                 "Telegram (deleted/self-destructing; excluded from failure "
                 "counts)"
             )
+        if self.given_up_files:
+            lines.append(
+                f"{self.given_up_files} file(s) keep failing; retried once a week"
+            )
         if (
             self.expired_reference_retries
             or self.fast_download_fallbacks
@@ -374,7 +383,7 @@ class MediaStats:
                 images); reported for context, not counted as missing.
         """
         still_missing = self.failed_files + self.hash_failures
-        complete = self.run_complete
+        complete = self.run_complete and not self.given_up_files
         lines = [
             f"Repair audit: {self.downloaded_files} missing or invalid file(s) "
             f"re-downloaded, {self.cached_files} already present and valid"
@@ -396,6 +405,10 @@ class MediaStats:
                 f"{self.unavailable_files} file(s) permanently unavailable on "
                 "Telegram (deleted or self-destructing; recorded in "
                 ".unavailable.json — not fixable, not counted as missing)"
+            )
+        if self.given_up_files:
+            lines.append(
+                f"{self.given_up_files} file(s) keep failing; retried once a week"
             )
         if skipped_by_type:
             lines.append(
@@ -731,7 +744,6 @@ class MediaMixin:
                     )
                 return path, "downloaded", final_size
             self.logger.warning(f"Failed to download media for message {message_id}")
-            self._record_failed()
             self._record_unavailable(
                 attachments_dir,
                 download_to,
@@ -739,6 +751,7 @@ class MediaMixin:
                 "download returned no file",
                 permanent=False,
             )
+            self._count_failure(attachments_dir, download_to)
             return None, "failed", None
         except asyncio.CancelledError:
             # Hard stop mid-transfer: remove the partially-written file so no
@@ -779,11 +792,11 @@ class MediaMixin:
             if permanent:
                 if stats is not None:
                     stats.unavailable_files += 1
-            else:
-                self._record_failed()
             self._record_unavailable(
                 attachments_dir, download_to, message_id, str(e), permanent=permanent
             )
+            if not permanent:
+                self._count_failure(attachments_dir, download_to)
             if permanent:
                 self.logger.warning(
                     "Media for message %s is no longer available on Telegram "
@@ -796,6 +809,17 @@ class MediaMixin:
                 f"Failed to download media for message {message_id}: {e}"
             )
             return None, "failed", None
+
+    def _count_failure(self, attachments_dir: Path, download_to: Path) -> None:
+        """Count a recorded failure, apart from files that always fail."""
+        manifest = self._get_unavailable_manifest(attachments_dir)
+        stats = getattr(self, "_media_stats", None)
+        if stats is not None and manifest.gave_up(
+            f"{download_to.parent.name}/{download_to.name}"
+        ):
+            stats.given_up_files += 1
+        else:
+            self._record_failed()
 
     def _record_unavailable(
         self,
@@ -2376,7 +2400,8 @@ class MediaMixin:
             getattr(self, "_current_connections", 0) or 0
         )
         self._media_stats.final_concurrency = self._live_concurrency_limit()
-        if self._media_stats.total_files or self._media_stats.failed_files:
+        stats = self._media_stats
+        if stats.total_files or stats.failed_files or stats.given_up_files:
             self.logger.info(self._media_stats.summary_line())
         # Repair folds the "verify" audit into the same single history walk:
         # report what was missing/invalid, what got re-downloaded, and whether

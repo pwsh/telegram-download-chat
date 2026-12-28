@@ -5,6 +5,7 @@ a persistent queue a file that failed once was skipped forever.
 """
 
 import json
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -19,7 +20,7 @@ from telethon.tl.types import (
 import telegram_download_chat.cli.commands as commands
 from telegram_download_chat.cli.arguments import parse_args
 from telegram_download_chat.core.hashes import UnavailableManifest
-from telegram_download_chat.core.media import MediaMixin
+from telegram_download_chat.core.media import MediaMixin, MediaStats
 from telegram_download_chat.core.verify import verify_download
 
 from .test_unavailable_media import VERIFY_ARGS, _make_verify_downloader, _server_msg
@@ -253,3 +254,54 @@ async def test_retrying_old_files_does_not_move_the_min_date(tmp_path):
     d = _Downloader(server=[_live(1)])
     await commands.retry_pending_media(d, "@c", [{"id": 1}], [], out)
     assert "watermark" not in [e["type"] for e in d.events]
+
+
+# --- files that keep failing --------------------------------------------------
+
+
+def _hopeless(tmp_path, last_attempt):
+    """A queue holding one file that has already failed many times."""
+    m = UnavailableManifest(tmp_path / "attachments")
+    for _ in range(12):
+        m.record("archives/1_a.zip", 1, "boom", permanent=False, now=last_attempt)
+    m.save()
+    return tmp_path / "messages.json"
+
+
+def test_hopeless_file_is_retried_weekly(tmp_path):
+    _hopeless(tmp_path, last_attempt=1000)
+    m = UnavailableManifest(tmp_path / "attachments")
+    assert m.retryable({1}, now=1000 + 6 * DAY) == ({}, 0)
+    assert m.retryable({1}, now=1000 + 7 * DAY) == ({"archives/1_a.zip": 1}, 0)
+
+
+@pytest.mark.asyncio
+async def test_hopeless_file_no_longer_holds_the_chat_back(tmp_path):
+    out = _hopeless(tmp_path, last_attempt=time.time())
+    d = _Downloader(server=[_live(1)], fail=[1])
+    assert await commands.retry_pending_media(d, "@c", [{"id": 1}], [], out) == (0, 0)
+    assert d._outstanding_media == 0
+
+
+@pytest.mark.asyncio
+async def test_weekly_retry_that_fails_keeps_the_chat_complete(tmp_path):
+    out = _hopeless(tmp_path, last_attempt=1000)
+    d = _Downloader(server=[_live(1)], fail=[1])
+    assert await commands.retry_pending_media(d, "@c", [{"id": 1}], [], out) == (1, 0)
+    summary = [e for e in d.events if e["type"] == "media_summary"][-1]
+    assert summary["run_complete"] is True
+    assert (summary["failed_files"], summary["given_up_files"]) == (0, 1)
+    assert d._outstanding_media == 0
+
+
+@pytest.mark.asyncio
+async def test_weekly_retry_recovers_the_file(tmp_path):
+    out = _hopeless(tmp_path, last_attempt=1000)
+    d = _Downloader(server=[_live(1)])
+    assert await commands.retry_pending_media(d, "@c", [{"id": 1}], [], out) == (1, 1)
+    assert UnavailableManifest(tmp_path / "attachments").get("archives/1_a.zip") is None
+
+
+def test_repair_report_does_not_call_a_missing_file_complete():
+    report = MediaStats(given_up_files=1).repair_summary()
+    assert "Result: COMPLETE" not in report

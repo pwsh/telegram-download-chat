@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlparse
 
-from telethon import TelegramClient
 from telethon.errors import (
     FloodWaitError,
     PhoneCodeEmptyError,
@@ -20,6 +19,7 @@ from telethon.errors import (
     SessionPasswordNeededError,
 )
 
+from .client import ReasonedTelegramClient as TelegramClient
 from .log_files import mask_phone
 
 logger = logging.getLogger(__name__)
