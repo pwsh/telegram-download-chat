@@ -55,6 +55,7 @@ def _rar5(path, *names, encrypted=False):
         ("exe", False),
         ("Downloaded from cults3d.com", False),
         ("exe/helmet.stl", False),
+        ("Social Media links/Instagram.lnk", False),
         ("__MACOSX/._setup.exe", False),
     ],
 )

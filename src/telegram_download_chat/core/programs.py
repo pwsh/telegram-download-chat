@@ -21,9 +21,10 @@ BLOCKED_REASON = "contains a program:"
 ENCRYPTED_REASON = "password-protected archive"
 
 #: Files that run something when opened. ``.com`` is left out on purpose: names
-#: like "Downloaded from example.com" are common inside archives.
+#: like "Downloaded from example.com" are common inside archives. So is ``.lnk``:
+#: many model archives include shortcuts to the author's web pages.
 PROGRAM_EXTENSIONS = frozenset(
-    "exe msi msix appx scr pif bat cmd ps1 vbs vbe js jse wsf wsh hta lnk cpl dll "
+    "exe msi msix appx scr pif bat cmd ps1 vbs vbe js jse wsf wsh hta cpl dll "
     "sys reg jar apk xapk app dmg pkg deb rpm appimage".split()
 )
 
