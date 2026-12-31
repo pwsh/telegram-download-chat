@@ -226,6 +226,13 @@ async def run_batch(
         downloader._media_min_size_mb = sub_args.media_min_size_mb
         downloader._media_skip_types = sub_args.media_skip_types
         downloader._media_skip_extensions = sub_args.media_skip_extensions
+        downloader._media_skip_names = (
+            sub_args.media_skip_names or args.media_skip_names
+        )
+        downloader._skip_programs = sub_args.skip_programs or args.skip_programs or None
+        downloader._keep_encrypted = (
+            sub_args.keep_encrypted or args.keep_encrypted or None
+        )
         downloader._media_ids = sub_args.media_ids
         downloader._repair_mode = bool(sub_args.repair or args.repair)
         downloader._dedup = bool(sub_args.dedup or args.dedup)
@@ -291,6 +298,9 @@ async def async_main() -> int:
     downloader._media_min_size_mb = args.media_min_size_mb
     downloader._media_skip_types = args.media_skip_types
     downloader._media_skip_extensions = args.media_skip_extensions
+    downloader._media_skip_names = args.media_skip_names
+    downloader._skip_programs = args.skip_programs or None  # None: use the config
+    downloader._keep_encrypted = args.keep_encrypted or None
     downloader._media_ids = args.media_ids
     downloader._repair_mode = bool(args.repair)
     downloader._dedup = bool(args.dedup)

@@ -37,6 +37,9 @@ class CLIOptions:
     media_min_size_mb: Optional[float] = None
     media_skip_types: Optional[str] = None
     media_skip_extensions: Optional[str] = None
+    media_skip_names: Optional[str] = None
+    skip_programs: bool = False
+    keep_encrypted: bool = False
     media_ids: Optional[str] = None
     exclude_users: Optional[str] = None
     repair: bool = False
@@ -279,10 +282,10 @@ def parse_args(argv: Optional[list[str]] = None) -> CLIOptions:
         "--dedup",
         action="store_true",
         help=(
-            "Skip downloading duplicate content: the same file re-posted in "
-            "other messages (same Telegram document id) reuses the already-"
-            "downloaded copy and is marked successful (requires --media; "
-            "index kept in attachments/.dedup.json)"
+            "Skip downloading duplicate content: a file that was re-posted or "
+            "re-uploaded, or that a chat saved in a neighbouring folder "
+            "already has, reuses the copy on disk and is marked successful "
+            "(requires --media; index kept in attachments/.dedup.json)"
         ),
     )
     parser.add_argument(
@@ -316,6 +319,39 @@ def parse_args(argv: Optional[list[str]] = None) -> CLIOptions:
             "Comma-separated filename extensions to always skip (requires "
             "--media), e.g. 'webp,tgs,mp4'. The leading dot and case are "
             "ignored, so 'webp', '.webp', and 'WEBP' are equivalent."
+        ),
+    )
+    parser.add_argument(
+        "--media-skip-names",
+        dest="media_skip_names",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated words or phrases; files with one of them in their "
+            "name are not downloaded (requires --media), e.g. "
+            "'cracked,premium desktop'. Whole words only; case and punctuation "
+            "are ignored"
+        ),
+    )
+    parser.add_argument(
+        "--skip-programs",
+        dest="skip_programs",
+        action="store_true",
+        help=(
+            "Do not keep programs (requires --media): files such as .exe, .msi "
+            "or .bat are not downloaded, and a zip, rar or 7z archive with one "
+            "inside is deleted right after its download. So are "
+            "password-protected archives, see --keep-encrypted. Damaged and "
+            "split archives cannot be checked and are kept"
+        ),
+    )
+    parser.add_argument(
+        "--keep-encrypted",
+        dest="keep_encrypted",
+        action="store_true",
+        help=(
+            "With --skip-programs: keep password-protected archives, unless "
+            "their file list shows a program"
         ),
     )
     parser.add_argument(

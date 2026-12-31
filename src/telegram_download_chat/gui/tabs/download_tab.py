@@ -855,9 +855,10 @@ class DownloadTab(QWidget):
         self.media_chk.toggled.connect(self.verify_hashes_chk.setEnabled)
         self.dedup_chk = QCheckBox("Skip duplicates")
         self.dedup_chk.setToolTip(
-            "When the same file was posted in several messages, download it "
-            "once and reuse it for the duplicates (matched by Telegram's "
-            "document id — recognized before any bytes transfer)."
+            "Download the same file only once: when it was posted again, "
+            "uploaded again, or already saved by another chat, the copy on "
+            "disk is reused. New uploads are recognized by comparing samples "
+            "of their content with files of the same size."
         )
         self.dedup_chk.setEnabled(False)
         self.media_chk.toggled.connect(self.dedup_chk.setEnabled)
@@ -865,6 +866,33 @@ class DownloadTab(QWidget):
         media_layout.addWidget(self.media_chk)
         media_layout.addWidget(self.verify_hashes_chk)
         media_layout.addWidget(self.dedup_chk)
+        self.skip_programs_chk = QCheckBox("Skip programs")
+        self.skip_programs_chk.setToolTip(
+            "For chats where programs are not expected, such as 3D models: "
+            "files like .exe, .msi or .bat are not downloaded, and a zip, rar "
+            "or 7z archive with one inside is deleted right after its "
+            "download. So are password-protected archives, unless you keep "
+            "them. Damaged and split archives cannot be checked and are kept. "
+            "Files already on disk are left alone. This does not replace "
+            "antivirus software."
+        )
+        self.skip_programs_chk.setEnabled(False)
+        self.media_chk.toggled.connect(self.skip_programs_chk.setEnabled)
+        media_layout.addWidget(self.skip_programs_chk)
+        self.keep_encrypted_chk = QCheckBox("Keep password-protected")
+        self.keep_encrypted_chk.setToolTip(
+            'With "Skip programs": keep archives that need a password. Their '
+            "content cannot be inspected, so they are deleted after their "
+            "download unless this is checked."
+        )
+        self.keep_encrypted_chk.setEnabled(False)
+        for chk in (self.media_chk, self.skip_programs_chk):
+            chk.toggled.connect(
+                lambda _: self.keep_encrypted_chk.setEnabled(
+                    self.media_chk.isChecked() and self.skip_programs_chk.isChecked()
+                )
+            )
+        media_layout.addWidget(self.keep_encrypted_chk)
         media_layout.addStretch()
         settings_form.addRow("Download media:", media_layout)
 
@@ -936,6 +964,19 @@ class DownloadTab(QWidget):
         self.media_chk.toggled.connect(self.media_skip_ext_edit.setEnabled)
         settings_form.addRow("Always skip extensions:", self.media_skip_ext_edit)
 
+        # Words in a filename that exclude it.
+        self.media_skip_names_edit = QLineEdit()
+        self.media_skip_names_edit.setPlaceholderText(
+            "e.g. cracked, unlocked, premium desktop — comma-separated"
+        )
+        self.media_skip_names_edit.setEnabled(False)
+        self.media_skip_names_edit.setToolTip(
+            "Never download files with one of these words or phrases in their "
+            "name. Whole words only, so 'cracked' does not match 'Nutcracker'."
+        )
+        self.media_chk.toggled.connect(self.media_skip_names_edit.setEnabled)
+        settings_form.addRow("Skip names containing:", self.media_skip_names_edit)
+
         # HTML export
         self.html_chk = QCheckBox("Telegram-style interactive HTML")
         settings_form.addRow("HTML export:", self.html_chk)
@@ -973,6 +1014,8 @@ class DownloadTab(QWidget):
                 self.media_chk,
                 self.verify_hashes_chk,
                 self.dedup_chk,
+                self.skip_programs_chk,
+                self.keep_encrypted_chk,
                 self.html_chk,
                 self.pdf_chk,
                 self.comments_chk,
@@ -1158,6 +1201,7 @@ class DownloadTab(QWidget):
             self.media_max_size_spin.valueChanged,
             self.media_min_size_spin.valueChanged,
             self.media_skip_ext_edit.textChanged,
+            self.media_skip_names_edit.textChanged,
             self.exclude_users_edit.textChanged,
             self.from_edit.dateChanged,
             self.until_edit.dateChanged,
@@ -1170,6 +1214,8 @@ class DownloadTab(QWidget):
             self.media_chk.toggled,
             self.verify_hashes_chk.toggled,
             self.dedup_chk.toggled,
+            self.skip_programs_chk.toggled,
+            self.keep_encrypted_chk.toggled,
             self.html_chk.toggled,
             self.pdf_chk.toggled,
             self.comments_chk.toggled,
@@ -1294,6 +1340,9 @@ class DownloadTab(QWidget):
                 "media_skip_extensions": self.media_skip_ext_edit.text().strip(),
                 "verify_hashes": self.verify_hashes_chk.isChecked(),
                 "dedup": self.dedup_chk.isChecked(),
+                "skip_programs": self.skip_programs_chk.isChecked(),
+                "keep_encrypted": self.keep_encrypted_chk.isChecked(),
+                "media_skip_names": self.media_skip_names_edit.text().strip(),
                 "html": self.html_chk.isChecked(),
                 "pdf": self.pdf_chk.isChecked(),
                 "comments": self.comments_chk.isChecked(),
@@ -1368,6 +1417,9 @@ class DownloadTab(QWidget):
                 chk.setChecked(bool(cfg.get(key, default)))
             self.verify_hashes_chk.setChecked(bool(cfg.get("verify_hashes", False)))
             self.dedup_chk.setChecked(bool(cfg.get("dedup", False)))
+            self.skip_programs_chk.setChecked(bool(cfg.get("skip_programs", False)))
+            self.keep_encrypted_chk.setChecked(bool(cfg.get("keep_encrypted", False)))
+            self.media_skip_names_edit.setText(cfg.get("media_skip_names", "") or "")
             self.html_chk.setChecked(bool(cfg.get("html", False)))
             self.pdf_chk.setChecked(bool(cfg.get("pdf", False)))
             self.comments_chk.setChecked(bool(cfg.get("comments", False)))

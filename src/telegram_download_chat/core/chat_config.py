@@ -77,6 +77,12 @@ DEFAULT_CHAT_CONFIG: Dict[str, Any] = {
     "media_other": True,
     # Filename extensions to always skip, comma-separated (e.g. "webp, .tgs").
     "media_skip_extensions": "",
+    # Words or phrases in a filename that exclude it, comma-separated.
+    "media_skip_names": "",
+    # Refuse programs, also inside archives.
+    "skip_programs": False,
+    # With skip_programs: keep password-protected archives.
+    "keep_encrypted": False,
     "verify_hashes": False,
     "dedup": False,
     "html": False,
@@ -186,6 +192,13 @@ def chat_config_to_cli_args(cfg: Dict[str, Any]) -> List[str]:
         skip_ext = (cfg.get("media_skip_extensions") or "").strip()
         if skip_ext:
             cmd_args.extend(["--media-skip-extensions", skip_ext])
+        skip_names = (cfg.get("media_skip_names") or "").strip()
+        if skip_names:
+            cmd_args.extend(["--media-skip-names", skip_names])
+        if cfg.get("skip_programs"):
+            cmd_args.append("--skip-programs")
+            if cfg.get("keep_encrypted"):
+                cmd_args.append("--keep-encrypted")
         if cfg.get("verify_hashes"):
             cmd_args.append("--verify-hashes")
         if cfg.get("dedup"):

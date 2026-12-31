@@ -39,6 +39,7 @@ _STATUS_DISPLAY = {
     "cached": ("Cached", "#888888"),
     "skipped": ("Skipped (size limit)", "#FF9800"),
     "failed": ("Failed", "#f44336"),
+    "blocked": ("Blocked (program or password-protected)", "#f44336"),
     "unavailable": ("Unavailable on Telegram", "#b58900"),
     "dedup": ("Duplicate (reused existing file)", "#7cb342"),
     "present": ("Downloaded", "#4CAF50"),
@@ -415,6 +416,8 @@ class FileListWidget(QWidget):
             deduped = 0
         if deduped:
             parts.append(f"{deduped} duplicates reused")
+        if event.get("blocked_files"):
+            parts.append(f"{event['blocked_files']} blocked")
         self.stats_label.setText(" • ".join(parts))
 
     def set_stats_text(self, text: str):

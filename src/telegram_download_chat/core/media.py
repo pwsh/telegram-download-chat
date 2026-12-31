@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -36,14 +37,23 @@ from telethon.tl.types import (
 from telethon.utils import get_peer_id
 
 from .auth import is_network_error
+from .duplicates import find_same_content, link_or_copy
 from .fast_download import FastDownloadStalled, SenderPool, describe_telegram_error
 from .fast_download import download_file as fast_download_file
 from .hashes import (
+    DEDUP_FILENAME,
     DedupIndex,
     HashManifest,
     UnavailableManifest,
     sha256_file,
     verify_against_telegram,
+)
+from .programs import (
+    BLOCKED_REASON,
+    ENCRYPTED_REASON,
+    check_for_program,
+    is_program_name,
+    name_matches,
 )
 from .progress import emit_progress
 from .rate_limiter import RateLimiter
@@ -235,6 +245,8 @@ class MediaStats:
     # document id) was already on disk; counted as successful.
     deduplicated_files: int = 0
     deduplicated_bytes: int = 0
+    # Deleted or not fetched again because a program is inside (--skip-programs).
+    blocked_files: int = 0
     # Permanently unavailable on Telegram (deleted / self-destructing).
     # Deliberately NOT part of failed_files: they can never succeed, so they
     # must not block the only-new-messages min-date advance forever.
@@ -303,6 +315,7 @@ class MediaStats:
             "hash_verified": self.hash_verified,
             "deduplicated_files": self.deduplicated_files,
             "deduplicated_bytes": self.deduplicated_bytes,
+            "blocked_files": self.blocked_files,
             "unavailable_files": self.unavailable_files,
             "given_up_files": self.given_up_files,
             "unprocessed_files": self.unprocessed_files,
@@ -345,6 +358,11 @@ class MediaStats:
             lines.append(
                 f"Deduplicated {self.deduplicated_files} file(s) "
                 f"({dedup_mb:.1f} MB saved — identical content already on disk)"
+            )
+        if self.blocked_files:
+            lines.append(
+                f"Blocked {self.blocked_files} file(s): programs or "
+                "password-protected archives"
             )
         if self.unavailable_files:
             lines.append(
@@ -563,7 +581,9 @@ class MediaMixin:
 
         Returns ``(path, status, size_bytes)`` where status is one of
         ``"downloaded"``, ``"cached"`` (already on disk from a previous run),
-        ``"skipped"`` (over the configured size limit), ``"failed"``, or
+        ``"skipped"`` (over the configured size limit), ``"blocked"``
+        (program or password-protected archive, see ``--skip-programs``),
+        ``"failed"``, or
         ``"none"`` (nothing downloadable). ``size_bytes`` is the on-disk size
         when the file exists, otherwise Telegram's declared size (if known).
         """
@@ -572,6 +592,24 @@ class MediaMixin:
         )
         if not media:
             return None, "none", None
+        if not self._resolve_dedup():
+            return await self._fetch_message_media(message, media, attachments_dir)
+        # The same file posted twice may come up twice at once: the second
+        # waits for the first, then finds the finished copy.
+        locks = getattr(self, "_dedup_locks", None)
+        if locks is None:
+            locks = self._dedup_locks = {}
+        binary_obj, _ = self._extract_binary_object(media)
+        doc_id = getattr(binary_obj, "id", None)
+        async with (
+            locks.setdefault(doc_id, asyncio.Lock()) if doc_id else nullcontext()
+        ):
+            return await self._fetch_message_media(message, media, attachments_dir)
+
+    async def _fetch_message_media(
+        self, message: Any, media: Any, attachments_dir: Path
+    ) -> Tuple[Optional[Path], str, Optional[int]]:
+        """The work behind :meth:`_download_message_media_detailed`."""
 
         filename = self.get_filename(media)
         if not filename:
@@ -664,34 +702,37 @@ class MediaMixin:
                     self._record_skipped(declared_size)
                     return None, "skipped", declared_size
 
-        # Content dedup: the same file re-posted carries the same Telegram
-        # document id, so a duplicate is recognizable before any bytes move.
-        # Reuse the existing file (attachment_path points at it) and count
-        # the message as successful.
+        if self._resolve_skip_programs():
+            rel_path = f"{download_to.parent.name}/{download_to.name}"
+            known = self._get_unavailable_manifest(attachments_dir).get(rel_path) or {}
+            unwanted = [BLOCKED_REASON]
+            if not self._resolve_keep_encrypted():
+                unwanted.append(ENCRYPTED_REASON)
+            if str(known.get("reason")).startswith(tuple(unwanted)):
+                self._record_blocked()
+                return None, "blocked", None
+
+        # Reuse a copy that is already on disk (attachment_path points at it)
+        # and count the message as successful.
         dedup_doc_id = None
         if self._resolve_dedup():
             dedup_obj, dedup_size = self._extract_binary_object(media)
             dedup_doc_id = getattr(dedup_obj, "id", None)
             if dedup_doc_id is not None:
-                entry = self._get_dedup_index(attachments_dir).get(dedup_doc_id)
-                if entry and entry.get("path"):
-                    existing = attachments_dir / entry["path"]
-                    existing_size = self._file_size_or_none(existing)
-                    expected = entry.get("size")
-                    if existing.exists() and (
-                        expected is None or existing_size == expected
+                existing = await self._reuse_duplicate(
+                    message, dedup_doc_id, dedup_size, attachments_dir, download_to
+                )
+                if existing is not None:
+                    if existing == download_to and await self._block_program(
+                        download_to, attachments_dir, message_id
                     ):
-                        stats = getattr(self, "_media_stats", None)
-                        if stats is not None:
-                            stats.deduplicated_files += 1
-                            stats.deduplicated_bytes += existing_size or 0
-                        self.logger.info(
-                            "Duplicate content for message %s — reusing %s "
-                            "(same file already downloaded)",
-                            message_id,
-                            entry["path"],
-                        )
-                        return existing, "dedup", existing_size
+                        return None, "blocked", None
+                    existing_size = self._file_size_or_none(existing)
+                    stats = getattr(self, "_media_stats", None)
+                    if stats is not None:
+                        stats.deduplicated_files += 1
+                        stats.deduplicated_bytes += existing_size or 0
+                    return existing, "dedup", existing_size
 
         download_to.parent.mkdir(parents=True, exist_ok=True)
 
@@ -729,6 +770,8 @@ class MediaMixin:
                     ):
                         self._record_failed()
                         return None, "failed", None
+                if await self._block_program(path, attachments_dir, message_id):
+                    return None, "blocked", None
                 self._record_downloaded(path)
                 self._note_download_window(dl_start, time.monotonic())
                 self._stamp_file_date(path, message)
@@ -811,6 +854,47 @@ class MediaMixin:
             )
             return None, "failed", None
 
+    async def _block_program(
+        self, path: Path, attachments_dir: Path, message_id: Any
+    ) -> bool:
+        """Delete a file that just arrived if it is or contains a program, or
+        is an archive that needs a password (unless ``--keep-encrypted``).
+
+        Recorded as permanently unavailable, so it is neither fetched again
+        nor counted as missing while ``--skip-programs`` is on.
+        """
+        if not self._resolve_skip_programs():
+            return False
+        found = await asyncio.to_thread(check_for_program, path)
+        if found.program is not None:
+            reason = f"{BLOCKED_REASON} {found.program}"
+        elif found.encrypted and not self._resolve_keep_encrypted():
+            reason = ENCRYPTED_REASON
+        else:
+            if not found.checked:
+                self.logger.info(
+                    "Could not check %s for programs (password-protected, damaged "
+                    "or part of a split archive); keeping it",
+                    path.name,
+                )
+            return False
+        path.unlink()
+        self.logger.warning("Deleted %s: %s", path.name, reason)
+        self._record_unavailable(
+            attachments_dir,
+            path,
+            message_id,
+            reason,
+            permanent=True,
+        )
+        self._record_blocked()
+        return True
+
+    def _record_blocked(self) -> None:
+        stats = getattr(self, "_media_stats", None)
+        if stats is not None:
+            stats.blocked_files += 1
+
     def _count_failure(self, attachments_dir: Path, download_to: Path) -> None:
         """Count a recorded failure, apart from files that always fail."""
         manifest = self._get_unavailable_manifest(attachments_dir)
@@ -843,11 +927,14 @@ class MediaMixin:
         """A function telling why a message's media is excluded (None = wanted).
 
         Reasons: ``"none"`` (nothing downloadable), ``"ids"`` (not selected),
-        ``"type"`` or ``"extension"`` (excluded by the user's settings).
+        ``"type"``, ``"extension"``, ``"program"`` or ``"name"`` (excluded by
+        the user's settings).
         """
         only_ids = self._resolve_media_only_ids()
         skip_types = self._resolve_media_skip_types()
         skip_exts = self._resolve_media_skip_extensions()
+        skip_programs = self._resolve_skip_programs()
+        skip_names = self._resolve_media_skip_names()
 
         def exclusion(msg: Any) -> Optional[str]:
             is_dict = isinstance(msg, dict)
@@ -865,6 +952,10 @@ class MediaMixin:
                 return "type"
             if skip_exts and self._filename_extension(filename) in skip_exts:
                 return "extension"
+            if skip_programs and is_program_name(filename):
+                return "program"
+            if name_matches(filename, skip_names):
+                return "name"
             return None
 
         return exclusion
@@ -1055,6 +1146,31 @@ class MediaMixin:
             parts = list(raw)
         return {p.strip().lstrip(".").lower() for p in parts if str(p).strip()}
 
+    def _resolve_skip_programs(self) -> bool:
+        """Whether to refuse programs (CLI attr > config, default off)."""
+        value = getattr(self, "_skip_programs", None)
+        if value is None:
+            config = getattr(self, "config", None) or {}
+            value = (config.get("settings", {}) or {}).get("skip_programs", False)
+        return bool(value)
+
+    def _resolve_keep_encrypted(self) -> bool:
+        """Whether password-protected archives stay (CLI attr > config)."""
+        value = getattr(self, "_keep_encrypted", None)
+        if value is None:
+            config = getattr(self, "config", None) or {}
+            value = (config.get("settings", {}) or {}).get("keep_encrypted", False)
+        return bool(value)
+
+    def _resolve_media_skip_names(self) -> List[str]:
+        """Phrases that exclude a file by its name (CLI attr > config)."""
+        raw = getattr(self, "_media_skip_names", None)
+        if raw is None:
+            config = getattr(self, "config", None) or {}
+            raw = (config.get("settings", {}) or {}).get("media_skip_names")
+        parts = raw.split(",") if isinstance(raw, str) else (raw or [])
+        return [str(p).strip() for p in parts if str(p).strip()]
+
     @staticmethod
     def _filename_extension(filename: str) -> str:
         """Lowercase extension of ``filename`` without the dot ('' if none)."""
@@ -1192,6 +1308,106 @@ class MediaMixin:
         if key not in indexes:
             indexes[key] = DedupIndex(attachments_dir)
         return indexes[key]
+
+    async def _other_chats_attachments(self, attachments_dir: Path) -> List[Path]:
+        """Attachment folders of the chats saved next to this one."""
+        cache = getattr(self, "_other_attachments", None)
+        if cache is None:
+            cache = self._other_attachments = {}
+        if attachments_dir not in cache:
+
+            def load() -> List[Path]:
+                pattern = f"*/{attachments_dir.name}/{DEDUP_FILENAME}"
+                root = attachments_dir.parent.parent
+                found = [p.parent for p in sorted(root.glob(pattern))]
+                found = [p for p in found if p != attachments_dir]
+                for folder in found:
+                    self._get_dedup_index(folder)
+                return found
+
+            cache[attachments_dir] = await asyncio.to_thread(load)
+        return cache[attachments_dir]
+
+    async def _reuse_duplicate(
+        self,
+        message: Any,
+        doc_id: Any,
+        size: Optional[int],
+        attachments_dir: Path,
+        download_to: Path,
+    ) -> Optional[Path]:
+        """An existing copy of this file for this chat, or None.
+
+        Looks for the same Telegram file, then for a re-upload with the same
+        content; in this chat first, then in the chats saved next to it. A
+        copy found in another chat is linked into this one, so each chat
+        folder stays complete by itself.
+        """
+        index = self._get_dedup_index(attachments_dir)
+
+        def recorded(folder: Path) -> Optional[Path]:
+            entry = self._get_dedup_index(folder).get(doc_id)
+            if not entry or not entry.get("path"):
+                return None
+            path = folder / entry["path"]
+            actual = self._file_size_or_none(path)
+            if actual is None or entry.get("size") not in (None, actual):
+                return None
+            # A copy cut short in another chat was recorded with its own size.
+            if folder != attachments_dir and actual != size:
+                return None
+            return path
+
+        existing = recorded(attachments_dir)
+        how = "same file already downloaded"
+        if existing is None:
+            folders = [
+                attachments_dir,
+                *await self._other_chats_attachments(attachments_dir),
+            ]
+            for folder in folders[1:]:
+                existing = recorded(folder)
+                if existing is not None:
+                    break
+            else:
+                candidates = [
+                    folder / rel
+                    for folder in folders
+                    for rel in self._get_dedup_index(folder).paths_of_size(size or 0)
+                    if self._file_size_or_none(folder / rel) == size
+                ]
+                same = await find_same_content(
+                    self.client, message, size or 0, candidates
+                )
+                if not same:
+                    return None
+                existing = same[0]
+                how = "re-upload with the same content"
+
+        if attachments_dir not in existing.parents:
+            source = existing
+            try:
+                await asyncio.to_thread(link_or_copy, source, download_to)
+            except OSError as e:
+                self.logger.warning(
+                    "Could not reuse %s for message %s (%s); downloading it",
+                    source,
+                    getattr(message, "id", "?"),
+                    e,
+                )
+                return None
+            existing = download_to
+            how += f" in {source.parents[2].name}"
+        rel_path = f"{existing.parent.name}/{existing.name}"
+        index.record(doc_id, rel_path, self._file_size_or_none(existing))
+        self.logger.info(
+            "Duplicate content for message %s — reusing %s (%s)",
+            getattr(message, "id", None)
+            or (message.get("id") if isinstance(message, dict) else None),
+            rel_path,
+            how,
+        )
+        return existing
 
     def _resolve_media_only_ids(self) -> Optional[set]:
         """Restrict media downloads to these message ids (``--media-ids``).
@@ -2175,6 +2391,22 @@ class MediaMixin:
                 skipped_by_ext,
                 ", ".join(sorted(skip_exts)),
             )
+
+        for why, label in (
+            ("program", "program(s)"),
+            ("name", "file(s) with an unwanted name"),
+        ):
+            if why in exclusions:
+                self.logger.info(
+                    "Excluding %d %s: %s",
+                    exclusions.count(why),
+                    label,
+                    ", ".join(
+                        f"{_msg_id(m)}_{self.get_filename(_msg_media(m))}"
+                        for m, reason in zip(messages, exclusions)
+                        if reason == why
+                    )[:500],
+                )
 
         # Total declared bytes across the files that will actually download,
         # so consumers can show remaining size / speed / ETA.

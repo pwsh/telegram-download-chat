@@ -282,6 +282,7 @@ async def verify_download(
     expected_attachments: Dict[int, tuple] = {}
     scanned = 0
     server_total = 0
+    exclusion = downloader.media_filter()
     message_iter = downloader.client.iter_messages(entity)
     async for msg in message_iter:
         scanned += 1
@@ -321,6 +322,8 @@ async def verify_download(
         if not media or downloader.get_filename(media) is None:
             continue
         if skip_types and downloader._get_media_category(media) in skip_types:
+            continue
+        if exclusion(msg) in ("program", "name"):
             continue
         binary_obj, declared = downloader._extract_binary_object(media)
         if max_bytes is not None and declared is not None and declared > max_bytes:
@@ -519,7 +522,7 @@ async def verify_download(
         if attachments_unavailable:
             logger.info(
                 "Verify %s: %d attachment(s) are permanently unavailable on "
-                "Telegram (deleted or self-destructing; see "
+                "Telegram or blocked for containing a program (see "
                 "attachments/.unavailable.json) — not counted as missing. "
                 "Ids: %s",
                 safe_chat_name,

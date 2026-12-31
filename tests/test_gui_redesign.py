@@ -879,3 +879,31 @@ def test_file_manager_selective_download(qapp):
     panel.download_requested.connect(lambda ids: captured.setdefault("ids", ids))
     panel._emit_download_selected()
     assert captured["ids"] == ["5"]
+
+
+def test_program_and_name_filters_round_trip(qapp):
+    tab = _make_tab()
+    tab.chat_id_edit.setText("@chat")
+    tab.media_chk.setChecked(True)
+    assert "--skip-programs" not in tab._build_jobs()[0]["args"]
+
+    assert not tab.keep_encrypted_chk.isEnabled()
+    tab.skip_programs_chk.setChecked(True)
+    assert tab.keep_encrypted_chk.isEnabled()
+    assert "--keep-encrypted" not in tab._build_jobs()[0]["args"]
+    tab.keep_encrypted_chk.setChecked(True)
+    tab.media_skip_names_edit.setText("cracked, unlocked")
+    args = tab._build_jobs()[0]["args"]
+    assert "--skip-programs" in args
+    assert "--keep-encrypted" in args
+    assert args[args.index("--media-skip-names") + 1] == "cracked, unlocked"
+
+    settings = {}
+    tab.save_settings(settings)
+    assert settings["chats"][0]["skip_programs"] is True
+    assert settings["chats"][0]["keep_encrypted"] is True
+    assert settings["chats"][0]["media_skip_names"] == "cracked, unlocked"
+    tab._chat_to_form({"chat": "@other"})
+    assert not tab.skip_programs_chk.isChecked()
+    assert not tab.keep_encrypted_chk.isChecked()
+    assert tab.media_skip_names_edit.text() == ""

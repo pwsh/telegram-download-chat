@@ -6,6 +6,7 @@
 telethon>=1.46.0
 PyYAML>=6.0.0
 cryptg>=0.4
+rarfile>=4.1
 PySide6-Essentials>=6.5.0
 reportlab>=4.0.0
 jinja2>=3.0.0

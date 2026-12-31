@@ -32,7 +32,10 @@ dependencies = [
     "PyYAML>=6.0.0",
     # Hardware-accelerated AES for Telethon. Without it MTProto decryption
     # runs in pure Python and caps download speed at a few hundred KB/s.
-    "cryptg>=0.4"
+    "cryptg>=0.4",
+    # Lists the files in RAR archives for --skip-programs (pure Python; no
+    # unrar program needed for that).
+    "rarfile>=4.1"
 ]
 
 [project.optional-dependencies]

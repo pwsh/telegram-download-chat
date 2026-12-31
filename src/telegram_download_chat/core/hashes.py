@@ -23,7 +23,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Collection, Dict, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Set, Tuple
 
 from .atomic import write_json_atomic
 
@@ -356,6 +356,7 @@ class DedupIndex:
     def __init__(self, attachments_dir: Path) -> None:
         self.path = Path(attachments_dir) / DEDUP_FILENAME
         self._data: Dict[str, Dict[str, Any]] = {}
+        self._by_size: Optional[Dict[int, Set[str]]] = None
         self._dirty = False
         self.load()
 
@@ -373,10 +374,20 @@ class DedupIndex:
         entry = self._data.get(str(doc_id))
         return entry if isinstance(entry, dict) else None
 
+    def paths_of_size(self, size: int) -> List[str]:
+        """The recorded files of exactly this size."""
+        if self._by_size is None:
+            self._by_size = {}
+            for entry in self._data.values():
+                if isinstance(entry, dict) and entry.get("path") and entry.get("size"):
+                    self._by_size.setdefault(entry["size"], set()).add(entry["path"])
+        return sorted(self._by_size.get(size, ()))
+
     def record(self, doc_id: Any, rel_path: str, size: Optional[int]) -> None:
         """Remember where this document's content lives on disk."""
         if doc_id is None:
             return
+        self._by_size = None
         self._data[str(doc_id)] = {
             "path": str(rel_path).replace("\\", "/"),
             "size": int(size) if size is not None else None,

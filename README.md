@@ -112,6 +112,12 @@ telegram-download-chat username --media --verify-hashes
 # Skip re-downloading duplicate content (same file re-posted elsewhere)
 telegram-download-chat username --media --dedup
 
+# Refuse programs, also inside archives (for chats that only share models, pictures, ...)
+telegram-download-chat username --media --skip-programs --media-skip-names "cracked,premium desktop"
+
+# The same, but keep password-protected archives (they are deleted otherwise)
+telegram-download-chat username --media --skip-programs --keep-encrypted
+
 # Show downloaded/total size, speed, and ETA in the progress log
 telegram-download-chat username --media --progress-stats
 
@@ -204,10 +210,13 @@ options:
   --media-min-size-mb N Skip media files smaller than N MB (requires --media)
   --media-skip-types T  Comma-separated media categories to exclude (requires --media), e.g. 'images' or 'images,videos'
   --media-skip-extensions E  Comma-separated filename extensions to always skip (requires --media), e.g. 'webp,tgs'; leading dot and case ignored
+  --media-skip-names W  Comma-separated words or phrases; files with one of them in their name are not downloaded, e.g. 'cracked,premium desktop'
+  --skip-programs       Do not keep programs: .exe, .msi, .bat etc. are not downloaded, and a zip/rar/7z archive with one inside is deleted after its download; so are password-protected archives
+  --keep-encrypted      With --skip-programs: keep password-protected archives, unless their file list shows a program
   --media-ids LIST      Targeted download: fetch only these messages by id (no history walk) and download their media; comma-separated, or @path to a file of ids
   --exclude-users IDS   Drop messages (and media) from these sender ids before saving
   --repair              Resume + re-validate every downloaded file (size + recorded hash); corrupt/incomplete files are re-downloaded
-  --dedup               Skip downloading duplicate content: the same file re-posted (same Telegram document id) reuses the existing copy
+  --dedup               Skip downloading duplicate content: a file re-posted, re-uploaded, or already saved by a chat in a neighbouring folder reuses the existing copy
   --progress-stats      Include downloaded/total size, current speed, and ETA in the media progress log lines
   --verify              Audit instead of download: report messages/attachments missing from the local export (exit code 1 when incomplete)
   --verify-hashes       Check files against Telegram's SHA-256 chunk hashes during download and record them in attachments/.hashes.json
@@ -723,7 +732,7 @@ The **Chats** selector holds one configuration per chat. Use **Add** /
     (images, videos, audio, documents, archives, stickers, polls, other
     files); unchecked types are skipped. **Always skip extensions** — a
     comma-separated list of filename extensions to never download.
-  - **Verify hashes** / **Skip duplicates** (dedup by Telegram document id)
+  - **Verify hashes** / **Skip duplicates** (re-posts, re-uploads, and files other chats already saved)
     on the *Download media* row, message limit, date window, HTML/PDF
     export, channel comments (with a per-post limit), and more.
   - **Only new messages** mode advances each chat's min date as content is
