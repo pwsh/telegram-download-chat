@@ -242,6 +242,20 @@ async def _fetch_messages_by_ids(
     return fetched
 
 
+async def _until_stopped(downloader: Any, coro: Any) -> Any:
+    """The result of ``coro``, or None if the user stops the run meanwhile."""
+    stopped = getattr(downloader, "_check_stop_signal", lambda: None)
+    task = asyncio.ensure_future(coro)
+    try:
+        while not task.done():
+            if stopped() is not None:
+                return None
+            await asyncio.wait({task}, timeout=0.5)
+        return task.result()
+    finally:
+        task.cancel()
+
+
 async def retry_pending_media(
     downloader: Any,
     chat_identifier: Any,
@@ -260,17 +274,25 @@ async def retry_pending_media(
     """
     attachments_dir = output_path.parent / "attachments"
     manifest = UnavailableManifest(attachments_dir)
+    # ``existing`` last: where both hold a message, that record is the one kept.
     posts = {
         m["id"]: m
-        for m in [*existing, *fresh]
+        for m in [*fresh, *existing]
         if isinstance(m, dict)
         and isinstance(m.get("id"), int)
         and m.get("comment_of") is None
     }
     # Messages resumed from a partial file are plain dicts: their media cannot
     # be downloaded directly. Their real paths are only known once fetched.
+    # A stopped run can leave a partial file whose messages are already saved;
+    # whatever those still lack is in the queue under its real name.
     for m in fresh:
-        if isinstance(m, dict) and m.get("media") and not m.get("attachment_path"):
+        if (
+            isinstance(m, dict)
+            and m.get("media")
+            and not m.get("attachment_path")
+            and posts.get(m.get("id")) is m
+        ):
             manifest.mark_pending(f"partial/{m.get('id')}", m.get("id"))
     manifest.save()
 
@@ -285,10 +307,13 @@ async def retry_pending_media(
         entity = await downloader.get_entity(chat_identifier)
         if entity is None:
             raise ValueError("chat could not be resolved")
-        live = {
-            m.id: m
-            for m in await _fetch_messages_by_ids(downloader.client, entity, ids)
-        }
+        fetched = await _until_stopped(
+            downloader, _fetch_messages_by_ids(downloader.client, entity, ids)
+        )
+        if fetched is None:
+            downloader.logger.info("Stopped; they stay queued for the next run")
+            return 0, 0
+        live = {m.id: m for m in fetched}
     except Exception as e:
         downloader.logger.warning("Could not fetch them, will try again: %s", e)
         return 0, 0

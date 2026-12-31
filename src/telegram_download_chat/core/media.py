@@ -33,6 +33,7 @@ from telethon.tl.types import (
     Photo,
     WebPage,
 )
+from telethon.utils import get_peer_id
 
 from .auth import is_network_error
 from .fast_download import FastDownloadStalled, SenderPool, describe_telegram_error
@@ -1512,16 +1513,41 @@ class MediaMixin:
                     file_size,
                     used,
                 )
-                with download_to.open("wb") as fh:
-                    await fast_download_file(
-                        self.client,
-                        binary_obj,
-                        fh,
-                        file_size=file_size,
-                        connection_count=used,
-                        progress_callback=throttle,
-                        pool=getattr(self, "_sender_pool", None),
-                    )
+
+                async def transfer() -> None:
+                    with download_to.open("wb") as fh:
+                        await fast_download_file(
+                            self.client,
+                            binary_obj,
+                            fh,
+                            file_size=file_size,
+                            connection_count=used,
+                            progress_callback=throttle,
+                            pool=getattr(self, "_sender_pool", None),
+                        )
+
+                # All messages of a run are fetched up front, so once one
+                # link has expired the rest have too. Renew them before the
+                # transfer: a failed attempt also costs its connections, and
+                # Telegram limits how fast new ones may be opened.
+                if getattr(self, "_references_expired", False):
+                    fresh = await self._refetch_message(message, message_id)
+                    if fresh is not None:
+                        message = fresh
+                        binary_obj, _ = self._extract_binary_object(fresh.media)
+                try:
+                    await transfer()
+                except FileReferenceExpiredError:
+                    self._references_expired = True
+                    fresh = await self._refetch_message(message, message_id)
+                    if fresh is None:
+                        raise
+                    stats = getattr(self, "_media_stats", None)
+                    if stats is not None:
+                        stats.expired_reference_retries += 1
+                    message = fresh
+                    binary_obj, _ = self._extract_binary_object(fresh.media)
+                    await transfer()
                 return download_to
             except Exception as e:
                 if isinstance(e, (FloodWaitError, FastDownloadStalled)):
@@ -1659,7 +1685,8 @@ class MediaMixin:
         Telegram file references embedded in ``Message`` objects are short-lived;
         on a throttled run they may expire before the download starts. Resolve the
         target entity (the stored ``_current_entity`` from the active download, or
-        the message's ``peer_id`` as a fallback), then refetch the message to get a
+        the message's ``peer_id`` when it belongs to another chat, as comments do,
+        or no entity is stored), then refetch the message to get a
         non-stale reference.
 
         Returns the refetched ``Message`` only if it still carries media whose
@@ -1668,14 +1695,19 @@ class MediaMixin:
         (and on any failure).
         """
         entity = getattr(self, "_current_entity", None)
+        peer = getattr(message, "peer_id", None)
         if entity is None:
-            entity = getattr(message, "peer_id", None)
+            entity = peer
+        elif peer is not None:
+            try:
+                if get_peer_id(peer) != get_peer_id(entity):
+                    entity = peer
+            except TypeError:
+                pass  # not comparable: keep the active chat
         if entity is None:
             return None
 
-        self.logger.warning(
-            "File reference expired for message %s; refetching…", message_id
-        )
+        self.logger.debug("Renewing the file link of message %s", message_id)
         try:
             fresh = await self.client.get_messages(entity, ids=int(message_id))
         except Exception as e:

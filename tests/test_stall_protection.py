@@ -214,3 +214,49 @@ def test_timed_out_chat_is_marked_incomplete(monkeypatch):
     MainWindow._on_worker_finished(w, [], False)
     assert w._job_failed is True
     w._start_next_job.assert_called_once()  # the other chats still run
+
+
+# --- stopping a process that does not react -----------------------------------
+
+_DEAF = "import time; print('hi', flush=True); time.sleep(30)"
+
+
+def test_closing_ends_a_process_that_ignores_the_stop(monkeypatch, tmp_path):
+    w = _worker(monkeypatch, tmp_path, _DEAF, silence=60)
+    from telegram_download_chat.gui import worker as mod
+
+    monkeypatch.setattr(mod, "CLOSE_WAIT_MS", 300)
+    w.start()
+    while w.process is None:
+        time.sleep(0.02)
+    start = time.monotonic()
+    w.shut_down()
+    assert time.monotonic() - start < 10
+    # Qt aborts the whole app when a thread outlives the window.
+    assert w.isFinished()
+    assert w.process.poll() is not None
+
+
+def test_closing_does_not_list_the_download_folder(monkeypatch, tmp_path):
+    """On a network share that took longer than the window waited."""
+    (tmp_path / "messages.json").write_text("[]")
+    w = _worker(monkeypatch, tmp_path, "print('done')", silence=60)
+    files = []
+    w.finished.connect(lambda f, stopped: files.append(f))
+    w._closing = True
+    w.run()
+    assert files == [[]]
+
+
+def test_stopped_process_that_stays_silent_is_ended(monkeypatch, tmp_path):
+    w = _worker(monkeypatch, tmp_path, _DEAF, silence=60)
+    from telegram_download_chat.gui import worker as mod
+
+    monkeypatch.setattr(mod, "STOP_SILENCE_SECONDS", 0.5)
+    w.start()
+    while w.process is None:
+        time.sleep(0.02)
+    time.sleep(0.5)
+    w.stop()
+    assert w.wait(10000)
+    assert w.timed_out is False  # the user stopped it; it did not hang

@@ -17,6 +17,10 @@ from telegram_download_chat.paths import get_downloads_dir
 #: Longer than the longest wait the downloader honors (a 1 h rate limit).
 SILENCE_LIMIT_SECONDS = 2 * 3600
 SILENCE_CHECK_SECONDS = 30
+#: The same after the user pressed stop. Long enough to save a big chat.
+STOP_SILENCE_SECONDS = 120
+#: How long a closing window waits for the download process to stop by itself.
+CLOSE_WAIT_MS = 10_000
 
 
 def kill_process_tree(process) -> None:
@@ -72,6 +76,7 @@ class WorkerThread(QThread):
         self._is_running = True
         self._stopped_by_user = False
         self.timed_out = False  # ended by the silence watchdog
+        self._closing = False
         self._saw_output = False
         self.process = None
         self._stop_file = None  # Path to stop file for inter-process communication
@@ -105,6 +110,21 @@ class WorkerThread(QThread):
             except Exception:
                 # Fallback to terminate if stop file creation fails
                 self.process.terminate()
+
+    def shut_down(self) -> None:
+        """Stop for good because the window is closing.
+
+        Returns only once the thread has ended: Qt aborts the whole app when a
+        running thread is destroyed, which also left the process behind.
+        """
+        self._closing = True
+        self.stop()
+        if self.wait(CLOSE_WAIT_MS):
+            return
+        logging.warning("The download process did not stop in time; ending it")
+        if self.process:
+            kill_process_tree(self.process)
+        self.wait()
 
     def _parse_status(self, line):
         """Parse log line and emit status update for the status bar.
@@ -305,6 +325,12 @@ class WorkerThread(QThread):
                 silent = 0.0
                 continue
             silent += SILENCE_CHECK_SECONDS
+            if not self._is_running and silent >= STOP_SILENCE_SECONDS:
+                message = "The download did not react to the stop; ending it."
+                self.log.emit(message)
+                logging.warning(message)
+                kill_process_tree(self.process)
+                return
             if silent >= SILENCE_LIMIT_SECONDS:
                 self.timed_out = True
                 message = (
@@ -421,7 +447,8 @@ class WorkerThread(QThread):
             if not self.output_dir:
                 self.output_dir = get_downloads_dir()
             p = Path(self.output_dir)
-            if p.exists():
+            # Slow for big folders on a network share, and nobody is left to see it.
+            if not self._closing and p.exists():
                 # Get list of files with full paths and sort by modification time, newest first
                 all_files = []
                 for ext in ("*.json", "*.txt"):

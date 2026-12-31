@@ -302,7 +302,7 @@ def test_close_prompt_exit_now(prompt_window):
     _FakeBox.chosen_label = "Exit now (delete partial files)"
     event = MagicMock()
     w.closeEvent(event)
-    w.worker_thread.stop.assert_called_once_with()
+    w.worker_thread.shut_down.assert_called_once_with()
     event.accept.assert_called_once()
 
 

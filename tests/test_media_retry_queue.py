@@ -4,6 +4,7 @@ A resumed run only fetches messages newer than the last saved one, so without
 a persistent queue a file that failed once was skipped forever.
 """
 
+import asyncio
 import json
 import time
 from datetime import datetime, timezone
@@ -305,3 +306,42 @@ async def test_weekly_retry_recovers_the_file(tmp_path):
 def test_repair_report_does_not_call_a_missing_file_complete():
     report = MediaStats(given_up_files=1).repair_summary()
     assert "Result: COMPLETE" not in report
+
+
+@pytest.mark.asyncio
+async def test_leftover_partial_file_does_not_requeue_saved_messages(tmp_path):
+    """A stopped run keeps its partial file although messages.json is complete."""
+    out = _seed(tmp_path, ("archives/1_a.zip", 1))
+    media = {"_": "MessageMediaDocument"}
+    existing = [
+        {"id": 1, "media": media, "attachment_path": None},
+        {"id": 2, "media": media, "attachment_path": "archives/2_a.zip"},
+    ]
+    fresh = [{"id": i, "media": media} for i in (1, 2, 3)]  # only 3 is new
+    d = _Downloader(server=[_live(1), _live(2), _live(3)])
+    await commands.retry_pending_media(d, "@c", existing, fresh, out)
+    assert d.client.get_messages.await_args.kwargs["ids"] == [1, 3]
+    # The saved record is the one that is kept, so it must get the link.
+    assert existing[0]["attachment_path"] == "archives/1_a.zip"
+    assert fresh[2]["attachment_path"] == "archives/3_a.zip"
+
+
+@pytest.mark.asyncio
+async def test_stop_interrupts_the_lookup_of_queued_files(tmp_path):
+    """Telegram can make the lookup wait for minutes."""
+    out = _seed(tmp_path, ("archives/1_a.zip", 1))
+    d = _Downloader(server=[_live(1)])
+
+    async def wait_long(entity, ids):
+        await asyncio.sleep(60)
+
+    d.client.get_messages = wait_long
+    stop = []
+    d._check_stop_signal = lambda: "now" if stop else None
+    task = asyncio.create_task(
+        commands.retry_pending_media(d, "@c", [{"id": 1}], [], out)
+    )
+    await asyncio.sleep(0.05)
+    stop.append(1)
+    assert await asyncio.wait_for(task, 5) == (0, 0)
+    assert d._outstanding_media == 1  # still queued for the next run

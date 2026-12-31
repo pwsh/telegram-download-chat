@@ -1645,8 +1645,7 @@ class MainWindow(QMainWindow):
                 # Hard stop: in-flight transfers are cancelled and their
                 # partial files deleted by the core before the process exits.
                 self._job_queue = []
-                self.worker_thread.stop()
-                self.worker_thread.wait(5000)
+                self.worker_thread.shut_down()
             else:
                 event.ignore()
                 return

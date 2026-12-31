@@ -121,7 +121,8 @@ class DownloadMixin:
                 if output_file and save_partial and all_messages:
                     self._save_partial_messages(all_messages, output_path)
 
-                await asyncio.sleep(wait)
+                if not await self._sleep_with_stop(wait):
+                    break  # user stop while waiting
                 continue
             except Exception as e:
                 if not is_network_error(e):
